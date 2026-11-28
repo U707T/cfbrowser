@@ -37,6 +37,7 @@ class MainActivity : FlutterActivity() {
         private const val RENDER_TAG = "RenderBackend"
         private const val RAW_COOKIE_CHANNEL = "com.fluxdo/raw_cookie"
         private const val WEBAUTHN_CHANNEL = "com.fluxdo/webauthn"
+        private const val WEBVIEW_TUNING_CHANNEL = "com.fluxdo/webview_tuning"
 
         // 渲染后端回退开关的存储位置。shared_preferences 在 Android 侧的
         // 原生文件名与键前缀是插件约定；键名与 Dart 侧
@@ -685,6 +686,16 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // WebView 平台能力开关（目前只有 BFCache）
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, WEBVIEW_TUNING_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "enableBackForwardCache" -> {
+                    result.success(enableBackForwardCacheForAllWebViews())
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 
     // ======================== WebAuthn/PassKey ========================
@@ -718,6 +729,36 @@ class MainActivity : FlutterActivity() {
                 findWebViews(view.getChildAt(i), result)
             }
         }
+    }
+
+    // ======================== BFCache ========================
+
+    /**
+     * 为视图树里所有 WebView 打开 BFCache（Android WebView 默认关闭）。
+     *
+     * 返回本次实际更新的 WebView 数量；-1 表示当前 WebView 提供方不支持。
+     * 页面刚创建、平台视图还没挂上时可能返回 0，Dart 侧会在加载完成后再试。
+     */
+    private fun enableBackForwardCacheForAllWebViews(): Int {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.BACK_FORWARD_CACHE)) {
+            Log.i(TAG, "BFCache: 当前 WebView 版本不支持")
+            return -1
+        }
+        val webViews = mutableListOf<WebView>()
+        findWebViews(window.decorView, webViews)
+        var applied = 0
+        for (wv in webViews) {
+            try {
+                WebSettingsCompat.setBackForwardCacheEnabled(wv.settings, true)
+                applied++
+            } catch (e: Exception) {
+                // 单个实例设置失败不影响其它 WebView；不支持时整体已在上面的
+                // isFeatureSupported 拦掉，这里多半是 provider 的实现异常。
+                Log.w(TAG, "BFCache: 设置失败 ${e.message}")
+            }
+        }
+        Log.i(TAG, "BFCache: 已为 $applied/${webViews.size} 个 WebView 打开")
+        return applied
     }
 
     // ======================== 动态图标切换 ========================

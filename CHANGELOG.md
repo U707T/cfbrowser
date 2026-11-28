@@ -2,6 +2,33 @@
 
 所有版本的变更记录。beta / rc 版本提交在 stable 发版时会折叠并入对应 stable 版本。
 
+## [1.3.2] - 2026-11-29
+
+### 🚀 后退少一次整页重载：Android 打开 BFCache
+
+- Android WebView 默认关闭后退/前进缓存。新增原生通道 `com.fluxdo/webview_tuning`，
+  用 `WebSettingsCompat.setBackForwardCacheEnabled` 给视图树里的 WebView 打开 BFCache；
+  `WebViewFeature.BACK_FORWARD_CACHE` 不支持时静默跳过，行为与 1.3.1 一致。
+- 浏览器页注入 `pageshow` 探针：页面真的从缓存恢复时写一条 debug 日志
+  （`webview_bfcache` / `pageshow_persisted`），可在导出的日志里核对，而不是只看「感觉快了」。
+- 页面自己声明 `Cache-Control: no-store`、监听 `unload`，或 WebView 版本过旧时仍然会
+  重新加载；桌面端不经过这条通道。
+
+### 📌 切标签、重启后回到读到哪里
+
+- 标签新增 `scrollY`：document-start 脚本按 500ms 节流上报 `window.scrollY`，
+  切标签、关页、进后台时写回 `BrowserTabsService`，跟标签一起持久化。
+- 重新打开标签、切回标签或冷启动恢复时，加载完成后滚回原位置；图片晚到把文档撑高时
+  补滚一次，用户已经自己滚动则不再抢。新导航会把位置归零，后退/前进仍由 WebView
+  自己恢复。
+- 「重新打开关闭的标签」也会带回关闭时的位置。
+
+### 🛠 说明
+
+- 滚动恢复是尽力而为：页面用内部滚动容器、或加载后高度持续变化时可能对不齐。
+- BFCache 命中率与真实滚动手感需要 Android 真机复核；本轮验证范围见
+  [docs/release-1.3.2-detailed.md](docs/release-1.3.2-detailed.md)。
+
 ## [1.3.1] - 2026-11-27
 
 ### ↩️ 修复：网页里的手势返回没有反应

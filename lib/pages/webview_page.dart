@@ -16,6 +16,7 @@ import '../services/browser/browser_tabs_service.dart';
 import '../services/browser/browser_predictive_back.dart';
 import '../services/browser/browser_search_engine.dart';
 import '../services/browser/browser_url.dart';
+import '../services/browser/browser_webview_tuning.dart';
 import '../services/network/doh/network_settings_service.dart';
 import '../utils/frame_jank_monitor.dart';
 import '../utils/link_launcher.dart';
@@ -130,7 +131,7 @@ class WebViewPage extends ConsumerStatefulWidget {
 }
 
 class _WebViewPageState extends ConsumerState<WebViewPage>
-    with WebViewRenderGoneState<WebViewPage> {
+    with WebViewRenderGoneState<WebViewPage>, WidgetsBindingObserver {
   InAppWebViewController? _controller;
   bool _isLoading = true;
   String _currentUrl = '';
@@ -140,6 +141,28 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   bool _canGoForward = false;
   bool _historyStateSettled = false;
   int _navigationRevision = 0;
+
+  /// 页面最近一次上报的纵向滚动位置（CSS 像素）。
+  ///
+  /// 页面里的脚本按 500ms 节流回传，Dart 侧只更新这个字段；切标签、
+  /// 关页、进后台时才写回 [BrowserTabsService]，避免滚动时反复写盘。
+  double _scrollY = 0;
+
+  /// 当前文档是否已经上报过滚动；恢复位置时用它判断「用户已经自己滚过」。
+  bool _scrollReportedSinceLoad = false;
+
+  /// 切回标签时要恢复的滚动位置，以及它所属的文档 URL。
+  /// 只尝试一次，加载完成即清空。
+  double _pendingScrollRestore = 0;
+  String? _pendingScrollRestoreUrl;
+
+  /// 本页是否已经请求过 BFCache。
+  ///
+  /// 请求两次：WebView 创建后的下一帧一次，首次加载完成后一次。平台视图在
+  /// 创建回调里可能还没挂到视图树上（尤其是切标签的转场期间），加载完成
+  /// 那次是兜底。
+  bool _bfcacheRequestedOnCreate = false;
+  bool _bfcacheRequestedOnLoad = false;
 
   /// 刚发起后退/前进时记下的目标 URL；只有落地的导航等于它才算历史遍历。
   /// 没消费掉就说明这次遍历没成功，后续导航仍按新导航处理。
@@ -211,6 +234,13 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     // 新标签页没有要加载的地址，不要一进来就挂一条进度条。
     _isLoading = _currentUrl.isNotEmpty;
 
+    // 切回标签时接回上次的阅读位置；只认同一个文档，重定向后不再抢滚动。
+    _pendingScrollRestore = tab.scrollY;
+    _pendingScrollRestoreUrl = tab.url.isNotEmpty ? tab.url : _currentUrl;
+    _scrollY = tab.scrollY;
+
+    WidgetsBinding.instance.addObserver(this);
+
     _findController = FindInteractionController(
       onFindResultReceived: (_, activeMatch, numberOfMatches, isDoneCounting) {
         if (!mounted) return;
@@ -248,8 +278,14 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   @override
   void dispose() {
     FrameJankMonitor.logEvent('WEBVIEW', 'WebViewPage dispose');
-    _predictiveBack.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    // 先摘掉自己的监听，再写回滚动位置：updateScroll 会通知标签列表，
+    // 不能让它在本页 dispose 途中回调 setState。
     _tabs.tabs.removeListener(_onTabsChanged);
+    // 关页/切标签前把最后的位置写回标签；此后 `_tabs.close` 已经把标签
+    // 摘掉的情况会自动 no-op。
+    _saveScrollToTab();
+    _predictiveBack.dispose();
     _sessionTokenReconcileTimer?.cancel();
     _sessionTokenReconcileTimer = null;
 
@@ -285,6 +321,79 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   void _onTabsChanged() {
     if (!mounted) return;
     setState(() {});
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 进后台不一定会走 dispose（系统可能直接杀进程），先落一次盘。
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused) {
+      _saveScrollToTab();
+    }
+  }
+
+  /// 把当前滚动位置写回标签。
+  ///
+  /// 无痕标签也会写，但 [BrowserTabsService] 不持久化无痕标签，
+  /// 只在本次进程内有效。
+  void _saveScrollToTab() {
+    if (_isPopup) return;
+    _tabs.updateScroll(_tabId, _scrollY);
+  }
+
+  /// 请求原生打开 BFCache。
+  ///
+  /// [afterLoad] 区分「创建后」与「加载完成后」两次请求，各只发一次；
+  /// 平台视图没挂上时直接跳过也不报错。
+  Future<void> _ensureBackForwardCache({required bool afterLoad}) async {
+    if (afterLoad) {
+      if (_bfcacheRequestedOnLoad) return;
+      _bfcacheRequestedOnLoad = true;
+    } else {
+      if (_bfcacheRequestedOnCreate) return;
+      _bfcacheRequestedOnCreate = true;
+    }
+    await BrowserWebViewTuning.enableBackForwardCache();
+  }
+
+  /// 把页面滚回上次离开时的位置。
+  ///
+  /// 只滚一次往往不够：图片、字体晚到会把文档撑高，第一次 scrollTo 被
+  /// 截断。700ms 后补一次，但用户已经自己滚动过就不再抢。
+  Future<void> _restoreScrollPosition(
+    InAppWebViewController controller,
+    double target,
+  ) async {
+    final y = target.round();
+    if (y <= 0) return;
+
+    Future<void> scrollOnce() async {
+      try {
+        await controller.evaluateJavascript(source: 'window.scrollTo(0, $y)');
+      } catch (e) {
+        debugPrint('[WebViewPage] 恢复滚动位置失败: $e');
+      }
+    }
+
+    await scrollOnce();
+    await Future<void>.delayed(const Duration(milliseconds: 700));
+    if (!mounted ||
+        _controller != controller ||
+        _scrollReportedSinceLoad ||
+        webViewRenderGone) {
+      return;
+    }
+    await scrollOnce();
+  }
+
+  /// 同一个文档：忽略 `#fragment` 的差异。
+  static bool _sameDocument(String a, String b) {
+    if (a == b) return true;
+    final indexA = a.indexOf('#');
+    final indexB = b.indexOf('#');
+    final baseA = indexA < 0 ? a : a.substring(0, indexA);
+    final baseB = indexB < 0 ? b : b.substring(0, indexB);
+    return baseA == baseB;
   }
 
   @override
@@ -677,7 +786,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                           webViewEnvironment: windowsWebViewEnvironment,
                           initialSettings: _buildSettings(),
                           initialUserScripts:
-                              WebViewSettings.compatPolyfillScripts,
+                              WebViewSettings.browserUserScripts,
                           findInteractionController: _findController,
                           shouldOverrideUrlLoading: _shouldOverrideUrlLoading,
                           onCreateWindow: widget.allowPopups
@@ -696,6 +805,41 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                             _controller = controller;
                             // 老 WKWebView 的 JS 运行时错误回传到 LogWriter。
                             WebViewSettings.registerJsErrorReporter(controller);
+                            // BFCache 探针：页面从后退/前进缓存恢复时记一条日志。
+                            WebViewSettings.registerBfcacheProbe(controller);
+                            // 页面滚动位置回传（500ms 节流，见 WebViewSettings）。
+                            controller.addJavaScriptHandler(
+                              handlerName: 'cfbrowserScroll',
+                              callback: (args) {
+                                if (args.isEmpty || args[0] is! Map) {
+                                  return null;
+                                }
+                                final data = Map<String, dynamic>.from(
+                                  args[0] as Map,
+                                );
+                                final y = (data['y'] as num?)?.toDouble();
+                                if (y == null || !y.isFinite || y < 0) {
+                                  return null;
+                                }
+                                final url = data['url']?.toString();
+                                // 导航途中旧文档的迟到上报不能算到新页面上。
+                                if (url != null &&
+                                    url.isNotEmpty &&
+                                    _currentUrl.isNotEmpty &&
+                                    !_sameDocument(url, _currentUrl)) {
+                                  return null;
+                                }
+                                _scrollY = y;
+                                _scrollReportedSinceLoad = true;
+                                return null;
+                              },
+                            );
+                            // BFCache 必须等 WebView 挂到视图树上再开。
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              unawaited(
+                                _ensureBackForwardCache(afterLoad: false),
+                              );
+                            });
                             // 渲染进程退出后重建：接着打开刚才的页面。
                             final initialUrl =
                                 webViewGeneration > 0 && _currentUrl.isNotEmpty
@@ -748,6 +892,18 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               _historyStateSettled = false;
                               _isLoading = true;
                               _currentUrl = urlString;
+                              // 新文档从顶部开始；但如果这次加载正是要恢复
+                              // 阅读位置的那一次，保留原值，避免加载没完成
+                              // 就切走时把位置丢掉。
+                              final restoring =
+                                  _pendingScrollRestore > 0 &&
+                                  _pendingScrollRestoreUrl != null &&
+                                  _sameDocument(
+                                    _pendingScrollRestoreUrl!,
+                                    urlString,
+                                  );
+                              if (!restoring) _scrollY = 0;
+                              _scrollReportedSinceLoad = false;
                             });
                           },
                           onProgressChanged: (controller, progress) {
@@ -793,6 +949,28 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                                 _currentTitle = title;
                               }
                             });
+                            // 切标签的转场里，创建回调可能早于平台视图挂载；
+                            // 加载完成后兜一次。每个页面实例只发这一次。
+                            unawaited(_ensureBackForwardCache(afterLoad: true));
+                            // 切回标签时接回阅读位置；只认同一个文档，重定向或
+                            // 登录跳转后不再把旧偏移套到新页面上。
+                            final restoreTarget = _pendingScrollRestore;
+                            final restoreUrl = _pendingScrollRestoreUrl;
+                            _pendingScrollRestore = 0;
+                            _pendingScrollRestoreUrl = null;
+                            if (restoreTarget > 0 &&
+                                restoreUrl != null &&
+                                _sameDocument(
+                                  restoreUrl,
+                                  urlString ?? _currentUrl,
+                                )) {
+                              unawaited(
+                                _restoreScrollPosition(
+                                  controller,
+                                  restoreTarget,
+                                ),
+                              );
+                            }
                             if (widget.injectCss != null) {
                               unawaited(
                                 controller
@@ -818,12 +996,28 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                           onUpdateVisitedHistory:
                               (controller, url, isReload) async {
                                 final revision = _navigationRevision;
+                                final urlString = url?.toString();
+                                if (_currentUrl.isEmpty &&
+                                    _isBlankUrl(urlString)) {
+                                  return;
+                                }
+                                // 后退/前进落到旧文档时，之前的偏移属于上一页；
+                                // 清掉，等页面自己上报恢复后的位置。
+                                final traversal =
+                                    urlString != null &&
+                                    urlString == _pendingTraversalTarget;
                                 final bool canGoBack;
                                 final bool canGoForward;
+                                String? pageTitle;
                                 try {
                                   canGoBack = await controller.canGoBack();
                                   canGoForward = await controller
                                       .canGoForward();
+                                  // 后退命中 BFCache 时不会走 onLoadStop，
+                                  // 标题只能在这里补；只对历史遍历多查一次。
+                                  if (traversal) {
+                                    pageTitle = await controller.getTitle();
+                                  }
                                 } catch (e) {
                                   debugPrint('[WebViewPage] 读取历史状态失败: $e');
                                   return;
@@ -832,21 +1026,28 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                                     revision != _navigationRevision) {
                                   return;
                                 }
-                                final urlString = url?.toString();
-                                if (_currentUrl.isEmpty &&
-                                    _isBlankUrl(urlString)) {
-                                  return;
-                                }
                                 setState(() {
                                   _currentUrl = urlString ?? '';
                                   _canGoBack = canGoBack;
                                   _canGoForward = canGoForward;
                                   _historyStateSettled = true;
+                                  if (traversal) _scrollY = 0;
+                                  if (pageTitle != null &&
+                                      pageTitle.isNotEmpty) {
+                                    _currentTitle = pageTitle;
+                                  }
+                                  // 离开失败页后错误提示要撤掉：BFCache 恢复
+                                  // 不会触发 onLoadStart，否则错误页会盖住
+                                  // 已经正常恢复的页面。
+                                  if (_loadFailure != null &&
+                                      _loadFailure!.url != (urlString ?? '')) {
+                                    _loadFailure = null;
+                                  }
                                 });
                                 if (urlString != null && urlString.isNotEmpty) {
                                   _recordNavigation(
                                     urlString,
-                                    title: _currentTitle,
+                                    title: pageTitle ?? _currentTitle,
                                   );
                                 }
                               },
@@ -1241,6 +1442,9 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
 
   void _switchToTab(BrowserTab tab) {
     if (tab.id == _tabId) return;
+    // 先落位置再换页：pushReplacement 会等转场结束才 dispose 旧页面，
+    // 等它来保存就来不及给新页面用了。
+    _saveScrollToTab();
     _tabs.setActive(tab.id);
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(

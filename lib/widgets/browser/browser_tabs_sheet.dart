@@ -180,13 +180,14 @@ class _BrowserTabsSheet extends StatelessWidget {
                       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
                       child: Row(
                         children: [
-                          Text(
-                            '切回标签会重新加载页面，滚动位置暂不保留',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.outline,
+                          Expanded(
+                            child: Text(
+                              '切回标签会重新加载页面；滚动位置会恢复，表单与播放进度仍会丢失',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.outline,
+                              ),
                             ),
                           ),
-                          const Spacer(),
                           TextButton(
                             onPressed: () {
                               service.closeAll();

@@ -92,11 +92,14 @@ class BrowserTabsService {
   }
 
   /// 新建标签页。空 [url] 表示新标签页（显示快捷入口）。
+  ///
+  /// [scrollY] 只在「重新打开关闭的标签」时传入，用来接回原阅读位置。
   BrowserTab create({
     String url = '',
     String title = '',
     bool isPrivate = false,
     bool desktopMode = false,
+    double scrollY = 0,
   }) {
     final cleanUrl = url.trim();
     final history = _isWebUrl(cleanUrl) ? <String>[cleanUrl] : const <String>[];
@@ -109,6 +112,7 @@ class BrowserTabsService {
       updatedAt: DateTime.now(),
       isPrivate: isPrivate,
       desktopMode: desktopMode,
+      scrollY: _sanitizeScrollY(scrollY),
     );
 
     final list = <BrowserTab>[...tabs.value];
@@ -199,6 +203,7 @@ class BrowserTabsService {
         url: closed.url,
         title: closed.title,
         desktopMode: closed.desktopMode,
+        scrollY: closed.scrollY,
       );
       if (closed.history.isNotEmpty) {
         final history = closed.history;
@@ -252,6 +257,25 @@ class BrowserTabsService {
       index,
       tab.copyWith(desktopMode: enabled, updatedAt: DateTime.now()),
     );
+  }
+
+  /// 记录标签当前的纵向滚动位置（CSS 像素）。
+  ///
+  /// 只在切标签 / 关页 / 进后台时调用，不跟随每次滚动，避免滚动时反复
+  /// 序列化整份标签列表。差值小于 1 px 视为没动，不触发写盘。
+  void updateScroll(String id, double offset) {
+    final index = _indexOf(id);
+    if (index < 0) return;
+    final tab = tabs.value[index];
+    final next = _sanitizeScrollY(offset);
+    if ((tab.scrollY - next).abs() < 1) return;
+    _replaceAt(index, tab.copyWith(scrollY: next));
+  }
+
+  static double _sanitizeScrollY(double value) {
+    if (!value.isFinite || value <= 0) return 0;
+    // 页面高度异常时不至于写进一个天文数字。
+    return value > 10000000 ? 10000000 : value;
   }
 
   /// 记录一次页面导航，同时同步标签的 URL 级历史。
@@ -328,6 +352,8 @@ class BrowserTabsService {
         title: nextTitle,
         history: List<String>.unmodifiable(history),
         historyIndex: historyIndex,
+        // 换了文档，上一页的滚动位置不再适用于这一页。
+        scrollY: urlChanged ? 0 : tab.scrollY,
         updatedAt: DateTime.now(),
       ),
     );
@@ -347,6 +373,9 @@ class BrowserTabsService {
         url: url,
         title: '',
         historyIndex: nextIndex,
+        // 后退由 WebView 自己恢复位置；这里先清掉，避免把上一页的偏移
+        // 带到重建后的文档上。
+        scrollY: 0,
         updatedAt: DateTime.now(),
       ),
     );
@@ -366,6 +395,7 @@ class BrowserTabsService {
         url: url,
         title: '',
         historyIndex: nextIndex,
+        scrollY: 0,
         updatedAt: DateTime.now(),
       ),
     );

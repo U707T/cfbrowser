@@ -1,10 +1,10 @@
 /// 浏览器标签页。
 ///
 /// cfbrowser 的标签页是「轻量级」的：不保持后台 WebView 常驻，只保存
-/// 当前地址与一条 URL 级历史。切回标签页时用保存的地址重建 WebView，
-/// 后退/前进优先走 WebView 自己的历史，走不通时再回落到这里的历史。
+/// 当前地址、一条 URL 级历史与滚动位置。切回标签页时用保存的地址重建
+/// WebView，后退/前进优先走 WebView 自己的历史，走不通时再回落到这里的历史。
 ///
-/// 这样做的代价是切标签会丢页面滚动位置和表单状态，收益是：
+/// 这样做的代价是切标签会丢未提交的表单和媒体播放进度，收益是：
 /// - 标签页数量不受 WebView 内存占用限制；
 /// - 标签列表可以持久化，App 重启后仍能恢复；
 /// - 不需要把 WebViewPage 重构成多 WebView 的 IndexedStack。
@@ -18,6 +18,7 @@ class BrowserTab {
     required this.updatedAt,
     this.isPrivate = false,
     this.desktopMode = false,
+    this.scrollY = 0,
   });
 
   final String id;
@@ -37,6 +38,12 @@ class BrowserTab {
 
   /// 桌面版网站（覆盖 User-Agent）。
   final bool desktopMode;
+
+  /// 上次离开该标签时的纵向滚动位置（CSS 像素）。
+  ///
+  /// 只在切标签 / 关页 / 进后台时写回；新导航会归零，后退/前进仍由
+  /// WebView 自己恢复。它是「读到哪里」的近似值，不保证像素级精确。
+  final double scrollY;
 
   bool get canGoBack => historyIndex > 0 && history.isNotEmpty;
 
@@ -64,6 +71,7 @@ class BrowserTab {
     DateTime? updatedAt,
     bool? isPrivate,
     bool? desktopMode,
+    double? scrollY,
   }) {
     return BrowserTab(
       id: id,
@@ -74,6 +82,7 @@ class BrowserTab {
       updatedAt: updatedAt ?? this.updatedAt,
       isPrivate: isPrivate ?? this.isPrivate,
       desktopMode: desktopMode ?? this.desktopMode,
+      scrollY: scrollY ?? this.scrollY,
     );
   }
 
@@ -87,6 +96,7 @@ class BrowserTab {
       'updatedAt': updatedAt.toIso8601String(),
       'isPrivate': isPrivate,
       'desktopMode': desktopMode,
+      'scrollY': scrollY,
     };
   }
 
@@ -110,6 +120,14 @@ class BrowserTab {
           DateTime.now(),
       isPrivate: json['isPrivate'] as bool? ?? false,
       desktopMode: json['desktopMode'] as bool? ?? false,
+      scrollY: _parseScrollY(json['scrollY']),
     );
+  }
+
+  /// 老版本没有 `scrollY`，坏数据（负数 / NaN / 字符串）一律当 0。
+  static double _parseScrollY(Object? raw) {
+    final value = raw is num ? raw.toDouble() : 0.0;
+    if (!value.isFinite || value <= 0) return 0;
+    return value;
   }
 }

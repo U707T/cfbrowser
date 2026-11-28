@@ -214,4 +214,51 @@ void main() {
     expect(service.reopenLastClosed()!.url, 'https://example.com/1');
     expect(service.reopenLastClosed(), isNull);
   });
+
+  test('滚动位置写回标签并持久化，重启后读回', () async {
+    final tab = service.create(url: 'https://example.com/a');
+    service.updateScroll(tab.id, 640);
+    expect(service.byId(tab.id)!.scrollY, 640);
+
+    // 模拟进程重启：用同一份 prefs 重新 initialize。
+    final prefs = await SharedPreferences.getInstance();
+    await Future<void>.delayed(Duration.zero);
+    service.resetForTest();
+    await service.initialize(prefs);
+
+    expect(service.byId(tab.id)!.scrollY, 640);
+  });
+
+  test('新导航把滚动位置归零，后退/前进也不沿用旧偏移', () {
+    final tab = service.create(url: 'https://example.com/a');
+    service.updateScroll(tab.id, 900);
+    service.recordNavigation(tab.id, 'https://example.com/b');
+    expect(service.byId(tab.id)!.scrollY, 0);
+
+    service.updateScroll(tab.id, 300);
+    service.stepBack(tab.id);
+    expect(service.byId(tab.id)!.scrollY, 0);
+
+    service.updateScroll(tab.id, 200);
+    service.stepForward(tab.id);
+    expect(service.byId(tab.id)!.scrollY, 0);
+  });
+
+  test('坏滚动值不会写进标签', () {
+    final tab = service.create(url: 'https://example.com/a');
+    service.updateScroll(tab.id, -10);
+    expect(service.byId(tab.id)!.scrollY, 0);
+    service.updateScroll(tab.id, double.nan);
+    expect(service.byId(tab.id)!.scrollY, 0);
+    // 标签已经关掉时更新滚动位置是 no-op，不应抛异常。
+    service.updateScroll('not-a-tab', 100);
+  });
+
+  test('重新打开关闭的标签保留滚动位置', () {
+    final tab = service.create(url: 'https://example.com/a');
+    service.updateScroll(tab.id, 700);
+    service.close(tab.id);
+    final reopened = service.reopenLastClosed()!;
+    expect(reopened.scrollY, 700);
+  });
 }

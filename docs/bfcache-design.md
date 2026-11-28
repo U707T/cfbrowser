@@ -1,7 +1,8 @@
 # 往返缓存（Back-Forward Cache）设计 v0.1
 
-> 状态：规划（未实现）。本文只描述现状、目标结构、实施切片与验收口径，
-> 代码改动以"阶段"为单位落地，每个阶段都能独立发版、独立回滚。
+> 状态：L2（Android 原生 BFCache）与标签级滚动位置恢复已在 1.3.2 落地；
+> L1（后台标签保活）与 L3（冷恢复的表单/媒体状态）仍是规划。
+> 本文保留目标结构、实施切片与验收口径，代码改动以"阶段"为单位落地，每个阶段都能独立发版、独立回滚。
 
 ## 0. 一句话
 
@@ -16,15 +17,15 @@
 | 一个 `WebViewPage` 对应一个标签；切标签用 `pushReplacement` 换掉整条路由 | `lib/pages/webview_page.dart:909-916` |
 | 路由被替换 → `dispose()` → `_controller?.dispose()`，WebView 原生实例随之销毁 | `lib/pages/webview_page.dart:186-209` |
 | 新页面在 `onWebViewCreated` 里用 `tab.url` 重新 `loadUrl` | `lib/pages/webview_page.dart:597-612` |
-| 标签模型只保存"URL + URL 级历史"，**明确不保存**滚动位置与表单状态 | `lib/models/browser_tab.dart:1-14` |
-| 标签面板底部自己写着"切回标签会重新加载页面，滚动位置暂不保留" | `lib/widgets/browser/browser_tabs_sheet.dart:166-171` |
+| 标签模型保存 URL、URL 级历史与 `scrollY`；表单和媒体状态仍不保存（1.3.2 起滚动位置会恢复） | `lib/models/browser_tab.dart` |
+| 标签面板底部写着"切回标签会重新加载页面；滚动位置会恢复，表单与播放进度仍会丢失" | `lib/widgets/browser/browser_tabs_sheet.dart` |
 | 会话令牌（`WebViewUse`）的生命周期是"WebViewPage 从创建到 dispose" | `lib/pages/webview_page.dart:186-208, 245-260` |
-| Android WebView 的 BFCache **默认关闭**，需要应用显式打开；androidx.webkit 1.15.0 已在依赖里 | `android/app/build.gradle.kts:183` |
+| Android WebView 的 BFCache 默认关闭；1.3.2 起由 `com.fluxdo/webview_tuning` 通道 + androidx.webkit 主动打开 | `android/.../MainActivity.kt`、`lib/services/browser/browser_webview_tuning.dart` |
 
 后果（当前版本可复现）：
 
-1. **切标签 = 冷启动一个页面**：白屏 → 重新发请求 → 重新执行 JS，登录页/长贴滚动位置/未提交表单/视频进度全丢。
-2. **同标签后退/前进也大概率重载**：Android WebView 没开 BFCache 时 `goBack()` 会重新加载；`_goBack()` 在 WebView 历史用尽后还会退化成 `loadUrl()`（`webview_page.dart:866-885`），DOM 同样丢。
+1. **切标签 = 冷启动一个页面**：白屏 → 重新发请求 → 重新执行 JS；滚动位置已由 1.3.2 的标签级保存接回，未提交表单/视频进度仍会丢。
+2. **同标签后退/前进**：1.3.2 起已打开 Android 原生 BFCache，可缓存的页面不再重新请求；站点 `no-store`、监听 `unload`、WebView 过旧或桌面端仍会重载。`_goBack()` 在 WebView 历史用尽后还会退化成 `loadUrl()`（`webview_page.dart` 的 `_goBack`），DOM 同样丢。
 3. 每次切换都在做一次"原生 view 销毁 + 新建"，和 `EmbeddedBrowserControllerPool` 已经踩过的"创建/销毁风暴"是同一类问题（`lib/services/embedded_browser_controller_pool.dart:1-30` 的注释就是这个教训）。
 4. `dispose()` 不 await `_controller.dispose()`，切标签瞬间新旧两个 WebView 会短暂重叠。
 
@@ -73,10 +74,13 @@ BrowserShellPage（一条路由，常驻）
 
 ### L2 · 原生 BFCache（同标签往返）
 
-- **Android**：`WebViewCompat.setBackForwardCacheEnabled(webView, true)`，
-  先 `WebViewFeature.isFeatureSupported(WebViewFeature.BACK_FORWARD_CACHE)` 探测
-  （androidx.webkit ≥ 1.9.0 提供该 API，本项目依赖 1.15.0）；
-  必须在**首次 loadUrl 之前**调用。
+> 1.3.2 已按方案 A 落地：`com.fluxdo/webview_tuning` 通道 +
+> `WebSettingsCompat.setBackForwardCacheEnabled`；探针写入统一日志
+> （`webview_bfcache` / `pageshow_persisted`），诊断页计数尚未接入。
+
+- **Android**：可用的 API 是 `WebSettingsCompat.setBackForwardCacheEnabled(settings, true)`
+  （`WebViewCompat` 上没有同名方法），先 `WebViewFeature.isFeatureSupported(WebViewFeature.BACK_FORWARD_CACHE)` 探测；
+  页面在 `onWebViewCreated` 的下一帧与 `onLoadStop` 各请求一次，避免平台视图尚未挂载时漏掉。
   拿 WebView 实例有两条路：
   - **方案 A（先做，改动最小）**：`MainActivity` 注册 `com.fluxdo/bfcache`
     MethodChannel，`enable()` 时从 decorView 下找当前浏览器页的 `android.webkit.WebView`
@@ -116,9 +120,9 @@ BrowserShellPage（一条路由，常驻）
 | `lib/pages/webview_page.dart`（1279 行） | 拆成 `BrowserShellPage` / `BrowserPane` / `BrowserToolbar` / `BrowserFindSheet` / `BrowserLinkInterceptor` 五个文件；这是 L1 的前置条件，也是当前最大的结构债 |
 | `lib/services/browser/browser_pane_pool.dart`（新） | 容量、LRU、内存分档、suspend/drain、统计 |
 | `lib/services/browser/browser_tabs_service.dart` | `create/close/closeAll` 与池联动；淘汰时回写快照 |
-| `lib/models/browser_tab.dart` | 增加 `scrollX/scrollY`（持久化）；`paneState` 不进 JSON 或单独 key |
+| `lib/models/browser_tab.dart` | `scrollY` 已随 1.3.2 落地；`scrollX` 尚未做；`paneState` 不进 JSON 或单独 key |
 | `lib/pages/webview_page.dart` 会话令牌调用点 | `WebViewUse` 的结束边界从"页面 dispose"改为"pane 释放 / 失活超时" |
-| `android/.../MainActivity.kt` 或新文件 | BFCache MethodChannel（方案 A） |
+| `android/.../MainActivity.kt` 或新文件 | BFCache MethodChannel（方案 A，1.3.2 已落地） |
 | `lib/pages/perf_diagnostics_page.dart` | 池统计 + BFCache 命中率 |
 | `test/services/browser_pane_pool_test.dart`（新） | LRU / 容量 / 分档 / 淘汰顺序 |
 
@@ -126,7 +130,7 @@ BrowserShellPage（一条路由，常驻）
 
 | 阶段 | 内容 | 预估 | 验收 |
 |---|---|---|---|
-| **P0** | Android BFCache 开关 + `pageshow` 探针 + 诊断计数，不改页面结构 | 0.5–1 天 | 后退后 `persisted === true`；站内文章页后退不重新请求 |
+| **P0** | Android BFCache 开关 + `pageshow` 探针 + 诊断计数，不改页面结构（1.3.2 已完成开关与探针日志，诊断页计数未做） | 0.5–1 天 | 后退后 `persisted === true`；站内文章页后退不重新请求 |
 | **P1** | 拆 `webview_page.dart`，引入 `BrowserShellPage` + `BrowserPane`，池容量 1+1，开关默认关 | 3–5 天 | 切标签无白屏；抓包确认无第二次全量请求；内存增量 < 80 MB |
 | **P2** | 滚动/表单快照、淘汰恢复、内存分档、低内存清理 | 2–3 天 | 被淘汰的标签回来能回到原滚动位置；低端机不 OOM |
 | **P3** | 无痕 / 登录 / CF 验证 / 下载场景联调，默认开启 | 2–3 天 | 无痕标签不进池；登录与 CF 验证期间池内空 |

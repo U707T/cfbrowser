@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:collection' show UnmodifiableListView;
 import 'dart:convert';
 import 'dart:io' show Platform;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+
 import '../constants.dart';
 import 'eruda_settings_service.dart';
 import 'log/log_writer.dart';
@@ -285,6 +287,109 @@ class WebViewSettings {
       return UnmodifiableListView<UserScript>([_erudaDisableScript, ...cached]);
     }
     return cached;
+  }
+
+  /// 滚动位置上报脚本（浏览器页专用）。
+  ///
+  /// 500ms 节流把 `window.scrollY` 回传给 Dart，切标签/关页时写进标签；
+  /// 不用 Android 的 `onScrollChanged` —— 那个回调给的是物理像素，而且要
+  /// 按帧跨通道，代价比这里大。页面被销毁时最后 0.5s 的滚动可能丢失，
+  /// 对「回到读到哪里」足够。
+  static const String _scrollReporterJs = r'''
+(function () {
+  if (window.__cfbrowserScrollReporter) return;
+  window.__cfbrowserScrollReporter = true;
+  var timer = null;
+  function report() {
+    timer = null;
+    try {
+      var y = window.scrollY || 0;
+      if (!(y > 0)) y = 0;
+      window.flutter_inappwebview.callHandler('cfbrowserScroll', {
+        y: y,
+        url: String(location.href)
+      });
+    } catch (e) {}
+  }
+  function schedule() {
+    if (timer !== null) return;
+    timer = setTimeout(report, 500);
+  }
+  window.addEventListener('scroll', schedule, { passive: true });
+  window.addEventListener('pagehide', function () {
+    if (timer !== null) clearTimeout(timer);
+    report();
+  });
+})();
+''';
+
+  /// BFCache 探针。
+  ///
+  /// 只有页面真的从后退/前进缓存恢复时才会回传一次；日志里出现它，
+  /// 才说明「后退没重新请求文档」真的发生了。
+  static const String _bfcacheProbeJs = r'''
+(function () {
+  if (window.__cfbrowserBfcacheProbe) return;
+  window.__cfbrowserBfcacheProbe = true;
+  window.addEventListener('pageshow', function (event) {
+    if (!event.persisted) return;
+    try {
+      window.flutter_inappwebview.callHandler('cfbrowserBfcache', {
+        url: String(location.href),
+        persisted: true
+      });
+    } catch (e) {}
+  });
+})();
+''';
+
+  static final UserScript _scrollReporterScript = UserScript(
+    source: _scrollReporterJs,
+    injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+    forMainFrameOnly: true,
+  );
+
+  static final UserScript _bfcacheProbeScript = UserScript(
+    source: _bfcacheProbeJs,
+    injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+    forMainFrameOnly: true,
+  );
+
+  /// 浏览器页（[WebViewPage]）专用的 document-start 脚本：兼容 polyfill +
+  /// 滚动位置上报 + BFCache 探针。
+  static UnmodifiableListView<UserScript> get browserUserScripts =>
+      UnmodifiableListView<UserScript>([
+        ...compatPolyfillScripts,
+        _scrollReporterScript,
+        _bfcacheProbeScript,
+      ]);
+
+  /// 注册 BFCache 探针回传 handler：页面从缓存恢复时落一条 debug 日志。
+  ///
+  /// 与 JS 错误回传一样，走 [LogWriter] 的统一日志文件；只在开发者模式
+  /// 落盘，日常浏览不会因此多出文件 IO。
+  static void registerBfcacheProbe(InAppWebViewController controller) {
+    controller.addJavaScriptHandler(
+      handlerName: 'cfbrowserBfcache',
+      callback: (args) {
+        try {
+          final raw = args.isNotEmpty ? args[0] : null;
+          final data = raw is Map
+              ? Map<String, dynamic>.from(raw)
+              : const <String, dynamic>{};
+          LogWriter.instance.write(<String, dynamic>{
+            'timestamp': DateTime.now().toIso8601String(),
+            'level': 'debug',
+            'type': 'webview_bfcache',
+            'event': 'pageshow_persisted',
+            'message': '页面从 BFCache 恢复，未重新请求文档',
+            'pageUrl': data['url'],
+            'platform': Platform.operatingSystem,
+          });
+        } catch (_) {}
+        return null;
+      },
+    );
   }
 
   /// 注册 JS 错误 / lifecycle 回传 handler，把 WebView 内的事件落到 LogWriter。
