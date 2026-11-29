@@ -10,7 +10,8 @@
   用 `WebSettingsCompat.setBackForwardCacheEnabled` 给视图树里的 WebView 打开 BFCache；
   `WebViewFeature.BACK_FORWARD_CACHE` 不支持时静默跳过，行为与 1.3.1 一致。
 - 浏览器页注入 `pageshow` 探针：页面真的从缓存恢复时写一条 debug 日志
-  （`webview_bfcache` / `pageshow_persisted`），可在导出的日志里核对，而不是只看「感觉快了」。
+  （`webview_bfcache` / `pageshow_persisted`），打开开发者模式后可在日志里核对，
+  而不是只看「感觉快了」。
 - 页面自己声明 `Cache-Control: no-store`、监听 `unload`，或 WebView 版本过旧时仍然会
   重新加载；桌面端不经过这条通道。
 
