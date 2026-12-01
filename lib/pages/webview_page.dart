@@ -265,14 +265,30 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     FrameJankMonitor.logEvent('WEBVIEW', 'WebViewPage mount');
   }
 
-  /// 系统返回手势是否应由本页接管：有网页历史或标签历史可回退。
+  /// 系统返回手势是否应由本页接管：本页在前台，且有网页历史或标签历史可回退。
   ///
   /// 只在同一个函数里判定，认领与提交共用，避免出现「认领了却什么都不做」。
+  ///
+  /// **必须判本页是不是当前路由**：`BrowserPredictiveBack` 是挂在
+  /// `WidgetsBinding` 上的全局 observer，从 `initState` 活到 `dispose`，
+  /// 而本页被压到下层时仍留在导航栈里（`maintainState`）。不判当前路由，
+  /// 在浏览器页上打开书签页 / 历史页 / 标签面板 / 页内查找时，一次右滑会
+  /// 同时驱动上层路由弹出**和**下层网页后退 —— 两个动作都执行，等于多退
+  /// 一页，面板也会在网页已经后退的情况下还开着。
+  ///
+  /// 框架自己的预测返回探测器同样以 `route.isCurrent` 为闸门
+  /// （`_PredictiveBackGestureDetectorState._isEnabled`），这里与它对齐。
   bool _canSwipeBack() {
-    if (_isPopup) return false;
-    if (webViewRenderGone) return false;
-    if (_controller == null) return false;
-    return (_canGoBack || (_tabs.byId(_tabId)?.canGoBack ?? false));
+    if (!mounted) return false;
+    // 上层有页面或弹层压着时不算当前路由，把这次手势交回框架处理那一层。
+    final route = ModalRoute.of(context);
+    return shouldClaimBackGesture(
+      isCurrentRoute: route == null || route.isCurrent,
+      hasHistory: _canGoBack || (_tabs.byId(_tabId)?.canGoBack ?? false),
+      renderGone: webViewRenderGone,
+      isPopup: _isPopup,
+      hasController: _controller != null,
+    );
   }
 
   @override

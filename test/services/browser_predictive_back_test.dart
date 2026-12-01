@@ -111,4 +111,53 @@ void main() {
     h.handler.didChangeAppLifecycleState(AppLifecycleState.paused);
     expect(h.cancels, 0);
   });
+
+  group('shouldClaimBackGesture：本页必须在前台才认领', () {
+    // 回归：1.3.1 的 _canSwipeBack 只判「有没有历史」，没判本页是不是当前
+    // 路由。浏览器页上打开书签页 / 历史页 / 标签面板 / 页内查找时，一次右滑
+    // 会同时驱动上层弹出和下层的网页后退（两个动作都执行，等于多退一页）。
+    bool claim({
+      bool isCurrentRoute = true,
+      bool hasHistory = true,
+      bool renderGone = false,
+      bool isPopup = false,
+      bool hasController = true,
+    }) => shouldClaimBackGesture(
+      isCurrentRoute: isCurrentRoute,
+      hasHistory: hasHistory,
+      renderGone: renderGone,
+      isPopup: isPopup,
+      hasController: hasController,
+    );
+
+    test('前台 + 有历史：认领', () {
+      expect(claim(), isTrue);
+    });
+
+    test('上层压了页面或弹层：不认领，交回框架', () {
+      expect(claim(isCurrentRoute: false), isFalse);
+    });
+
+    test('上层压着时即使有历史也不认领（回归用例）', () {
+      // 有历史却不在前台，是最容易漏的组合：认领了就会在面板还开着的时候
+      // 让下层网页偷偷后退。
+      expect(claim(isCurrentRoute: false, hasHistory: true), isFalse);
+    });
+
+    test('没有可回退历史：不认领', () {
+      expect(claim(hasHistory: false), isFalse);
+    });
+
+    test('渲染进程被回收：不认领', () {
+      expect(claim(renderGone: true), isFalse);
+    });
+
+    test('弹窗页：不认领', () {
+      expect(claim(isPopup: true), isFalse);
+    });
+
+    test('控制器未就绪：不认领', () {
+      expect(claim(hasController: false), isFalse);
+    });
+  });
 }

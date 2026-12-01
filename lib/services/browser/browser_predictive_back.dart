@@ -4,6 +4,34 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart' show PredictiveBackEvent;
 import 'package:flutter/widgets.dart';
 
+/// 浏览器页是否应认领本次系统返回手势。
+///
+/// 认领与提交共用同一判定：认领了却不动作会白吞一次手势，动作了却没认领
+/// 会和框架重复处理。抽成纯函数是为了让「本页是否在前台」这条容易被漏掉的
+/// 条件有回归测试兜住。
+///
+/// 参数含义：
+/// - [isCurrentRoute]：本页是不是导航栈顶。上层压了书签页 / 历史页 / 标签
+///   面板 / 页内查找时必须是 false，否则一次右滑会同时驱动上层弹出和下层的
+///   网页后退（两个动作都执行，等于多退一页）；
+/// - [hasHistory]：网页或标签还有可回退的历史；
+/// - [renderGone]：WebView 渲染进程已被回收，此时没有可后退的页面；
+/// - [isPopup]：`window.open` 开出的弹窗页，不接管手势；
+/// - [hasController]：WebView 控制器是否就绪。
+bool shouldClaimBackGesture({
+  required bool isCurrentRoute,
+  required bool hasHistory,
+  required bool renderGone,
+  required bool isPopup,
+  required bool hasController,
+}) {
+  if (isPopup) return false;
+  if (renderGone) return false;
+  if (!hasController) return false;
+  if (!isCurrentRoute) return false;
+  return hasHistory;
+}
+
 /// 浏览器页的 Android 预测返回手势接管。
 ///
 /// 为什么需要单独一份：`PopScope(canPop: false)` 会让路由的
@@ -34,7 +62,12 @@ class BrowserPredictiveBack with WidgetsBindingObserver {
     this.onDragCancel,
   });
 
-  /// 当前是否由浏览器接管这次手势（有网页历史可回退）。
+  /// 当前是否由浏览器接管这次手势（本页在前台且有网页历史可回退）。
+  ///
+  /// 实现方**必须**把「本页是不是当前路由」算进去：本类是挂在
+  /// `WidgetsBinding` 上的全局 observer，生命周期从 `initState` 到
+  /// `dispose`，比「本页在前台」长得多。只判历史、不判当前路由，就会在
+  /// 上层压了书签页 / 标签面板时把本该属于上层的手势抢过来。
   final bool Function() isEnabled;
 
   /// 手势提交：执行一次网页后退。
