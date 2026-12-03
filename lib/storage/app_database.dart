@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:hive_ce/hive.dart';
@@ -25,6 +26,7 @@ class AppDatabase {
 
   static bool _initialized = false;
   static Future<void>? _initializing;
+  static String? _hiveDirectoryPath;
   static final Map<String, Box<Map>> _openBoxes = <String, Box<Map>>{};
   static final Map<String, Future<Box<Map>>> _openingBoxes =
       <String, Future<Box<Map>>>{};
@@ -49,6 +51,7 @@ class AppDatabase {
   static Future<void> debugReset() async {
     _initialized = false;
     _initializing = null;
+    _hiveDirectoryPath = null;
     debugBoxFactory = null;
     debugExportHistoryBoxFactory = null;
     _openBoxes.clear();
@@ -106,11 +109,11 @@ class AppDatabase {
   }
 
   /// 打开 box；若因文件损坏（append-only 日志被写坏、`unknown typeId` 等）
-  /// 打开失败，删除损坏文件后重开一次。
+  /// 打开失败，把损坏文件**改名保留**后重开一次。
   ///
-  /// 这些 box 全是可重建的本地缓存（书签 / 导出历史 / 图片索引 / 草稿），
-  /// Hive 对中段损坏「无法自动恢复」，删库重建是唯一可行且语义安全的兜底：
-  /// 最坏只是丢一次缓存、重新拉取，远好于整个功能崩溃甚至弹全局报错。
+  /// 不能直接删库：`local_drafts`（本地草稿快照，未同步内容只在本机）与
+  /// `export_history_*`（用户导出/同步历史）装的是用户产物，删掉不可恢复；
+  /// 改名保留至少留出人工抢救的机会（审计 03-2）。
   static Future<Box<Map>> _openBoxWithRecovery(
     String name,
     CompactionStrategy? compactionStrategy,
@@ -121,9 +124,32 @@ class AppDatabase {
     try {
       return await open();
     } catch (e) {
-      debugPrint('[AppDatabase] box "$name" 打开失败，判定为损坏，删库重建: $e');
-      await Hive.deleteBoxFromDisk(name);
+      debugPrint('[AppDatabase] box "$name" 打开失败，判定为损坏，改名保留后重建: $e');
+      await _preserveCorruptBoxFiles(name);
       return open();
+    }
+  }
+
+  /// 把打不开的 Hive 文件改名成 `*.corrupt-<millis>`，保留现场而不是删除。
+  ///
+  /// Hive 的磁盘文件是 `<name>.hive` / `<name>.lock`（名字会被转小写），
+  /// 改名后 Hive 再也看不到它们，下次打开是全新库。
+  static Future<void> _preserveCorruptBoxFiles(String name) async {
+    final dirPath = _hiveDirectoryPath;
+    if (dirPath == null) return;
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) return;
+    final base = name.toLowerCase();
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    for (final suffix in const ['.hive', '.lock', '.hivec']) {
+      final file = File(p.join(dir.path, '$base$suffix'));
+      if (!await file.exists()) continue;
+      try {
+        await file.rename('${file.path}.corrupt-$ts');
+        debugPrint('[AppDatabase] 已保留损坏文件: ${p.basename(file.path)}');
+      } catch (e) {
+        debugPrint('[AppDatabase] 保留损坏文件失败 ${p.basename(file.path)}: $e');
+      }
     }
   }
 
@@ -143,7 +169,9 @@ class AppDatabase {
       );
     }
     final directory = await getAppDataDirectory();
-    Hive.init(p.join(directory.path, 'hive'));
+    final hivePath = p.join(directory.path, 'hive');
+    Hive.init(hivePath);
+    _hiveDirectoryPath = hivePath;
     _initialized = true;
   }
 

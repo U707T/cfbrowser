@@ -2,6 +2,69 @@
 
 所有版本的变更记录。beta / rc 版本在 stable 发版时会折叠并入对应 stable 版本。
 
+## [1.3.4] - 2026-12-03
+
+### 🌐 网关：加速范围/设备证书保存后真的会重启
+
+- **现象**：已经在运行时改「加速范围」或切「设备独有证书」，界面提示
+  「已保存，网关已重启」，实际网关没重启 —— 新域名既不 MITM 也不钉出口，
+  直到手动重启 App。
+- **根因**：`start()` 用一张手写的 `sameConfig` 表判断要不要重启，表里没有
+  `extraCoveredHosts`（1.2.0 新增）与 CA；而 `restartProxy()` 只重放启动参数、
+  不先 `stop()`，所以用户显式点重启也救不回来。
+- **修复**：把全部启动期参数拍成 `DohProxyStartConfig` 快照（含加速范围、
+  预连接主机、CA 的 SHA-256 —— 只比较哈希不比较私钥明文、分享测量、UA、
+  指纹缓存路径、customNodes 等），`start()` 只做快照比较；`restartProxy()`
+  改为 `stop()` + `start()`。新增 `doh_proxy_start_config_test.dart`
+  （范围/CA/预连接/customNodes/UA 变化各自触发重启）。
+
+### 🔐 Android：先关掉「设备独有证书」开关（安全边界）
+
+- Android 的 WebView 信任锚只有 system/user/随包 CA，App 没有把设备 CA 装进
+  系统信任库的通道；打开该开关后，下次冷启动范围内 HTTPS 会全部证书错误，
+  开关文案却写着「更安全」。
+- 现在 Android 隐藏该开关并强制 `usePerDevice=false`（旧偏好不会再生效）；
+  桌面平台行为不变。等做出「导出 ca.crt → 安装 → 回读校验」流程再开放。
+  **这是修上面重启判定的前置项**：修好重启后该开关会立即生效，所以必须先关。
+
+### 📥 下载：进程被杀后不再留下「永远下载中」和假文件
+
+- 启动期对账：持久化里 `downloading` 记录统一改成「失败、进度归零」；
+  扫下载目录删本 App 的 `.part` 与内容为 `fluxdo-reservation-*` 的占位文件
+  （按内容判断，不碰用户文件）。
+- `removeById` 找不到记录时直接返回（旧代码用 `orElse: state.first` 兜底，
+  连点重试会删掉列表第一条的已完成文件）；记录 id 改为「微秒 + 自增序号」。
+- 单条损坏的下载记录只跳过它自己，不再让整份下载历史变空。
+
+### 🗂️ 数据：清理与坏库自愈不再越界
+
+- `*.trash` 清理只认本 App 的命名白名单（`<legacyCacheKey>.<millis>.trash`）：
+  桌面端 temp 是用户共享的 `%TEMP%` / `/tmp`，不再把别的程序的目录算进
+  「其它数据」或删掉。
+- Hive box 打开失败时把文件改名成 `*.corrupt-<millis>` 保留现场，不再直接
+  删库（`local_drafts`、`export_history` 不可重建）。
+
+### 🧭 浏览器页：叠加页面不再双活
+
+- 从书签/历史/我的浏览器再打开网页时，被盖住的 `WebViewPage` 之前仍保持
+  60s 会话对账定时器、滚动上报与整页 `setState`。现在用 `RouteAware` 在
+  `didPushNext` 停定时器、跳过非当前路由的 `setState`，`didPopNext` 恢复。
+
+### 🖥️ 桌面端：回前台恢复链不再被第一个异常截断
+
+- `flutter_foreground_task` 只有 Android/iOS 实现，Windows/Linux 上
+  `enable()/disable()` 的 `MissingPluginException` 会截断 `resumeFromBackground`
+  （`_t` 对账、退出后台轮询、网络保活全部不执行）。现在非 Android 直接早返回，
+  且 `_enabled` 只在服务真正启动后才置位。
+
+### 🔔 失败可见
+
+- 网关启动失败不再只在网络设置页可见：`leaveStandby()` 返回真实结果，网页
+  错误页追加「本地加速网关启动失败」入口，首页状态行区分
+  「待命 / 运行中 / 启动失败」。
+- 备份导入改为「整表预校验后再写」：任一 key 类型不符时不写入任何键；
+  按钮文案从「导入并重启」改成「导入数据」（只写 prefs，需冷启动生效）。
+
 ## [1.3.3] - 2026-12-01
 
 ### ↩️ 修复：上层页面开着时，右滑会连带把下层网页后退

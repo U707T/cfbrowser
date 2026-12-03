@@ -601,6 +601,12 @@ class _CertGuideState extends State<_CertGuide> {
       );
     }
 
+    // Android: 没有把设备 CA 装进系统信任库的通道，开启后范围内 HTTPS 会
+    // 全部证书错误（审计 Y1）。先隐藏开关，等有安装/校验流程再开放。
+    if (Platform.isAndroid) {
+      return const SizedBox.shrink();
+    }
+
     // 其他平台: per-device 证书开关
     return SwitchListTile(
       secondary: Icon(

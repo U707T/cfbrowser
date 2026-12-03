@@ -27,18 +27,27 @@ class CertPreferenceService {
   /// 其余平台 per-device 为可选项
   static bool get isPerDeviceOptional => !isPerDeviceRequired;
 
+  /// Android 暂不支持设备独有证书（审计 Y1）。
+  ///
+  /// Android 的 WebView 信任锚只有 system / user / 随包 CA，没有把设备 CA
+  /// 装进系统信任库的通道；开启后范围内 HTTPS 会全部报证书错误，而开关文案
+  /// 还写着「更安全」。先隐藏并禁用该偏好，等做出安装/校验流程后再开放。
+  static bool get isPerDeviceDisabled => Platform.isAndroid;
+
   /// 是否使用 per-device CA
   ///
-  /// iOS/macOS/Windows 强制返回 true（平台要求），其他平台读取用户偏好
+  /// iOS/macOS/Windows 强制返回 true（平台要求），其他平台读取用户偏好；
+  /// Android 无条件返回 false，避免旧偏好残留导致冷启动后证书错误。
   static Future<bool> usePerDevice() async {
     if (isPerDeviceRequired) return true;
+    if (isPerDeviceDisabled) return false;
     final prefs = await SharedPreferences.getInstance();
     return prefs.getBool(_usePerDeviceKey) ?? false;
   }
 
   /// 设置是否使用 per-device CA（仅对非 iOS/macOS 平台生效）
   static Future<void> setUsePerDevice(bool value) async {
-    if (isPerDeviceRequired) return;
+    if (isPerDeviceRequired || isPerDeviceDisabled) return;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_usePerDeviceKey, value);
   }

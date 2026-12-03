@@ -221,4 +221,57 @@ void main() {
       );
     });
   });
+
+  group('DownloadService.sweepStaleDownloadFilesIn', () {
+    late Directory downloadDirectory;
+
+    setUp(() {
+      downloadDirectory = Directory.systemTemp.createTempSync(
+        'fluxdo-download-sweep-test-',
+      );
+    });
+
+    tearDown(() {
+      downloadDirectory.deleteSync(recursive: true);
+    });
+
+    test('只删本 App 的 .part 与内容为占位 marker 的文件，保留用户文件', () async {
+      final temporary = File(
+        p.join(downloadDirectory.path, '.fluxdo-download-abc.part'),
+      )..writeAsStringSync('partial bytes');
+      final placeholder = File(
+        p.join(downloadDirectory.path, 'report.pdf'),
+      )..writeAsStringSync('fluxdo-reservation-deadbeef');
+      final userFile = File(
+        p.join(downloadDirectory.path, 'keep.pdf'),
+      )..writeAsStringSync('real content');
+      final foreignPart = File(
+        p.join(downloadDirectory.path, 'other-program.part'),
+      )..writeAsStringSync('x');
+
+      final removed = await DownloadService.sweepStaleDownloadFilesIn(
+        downloadDirectory,
+      );
+
+      expect(removed, 2);
+      expect(temporary.existsSync(), isFalse);
+      expect(placeholder.existsSync(), isFalse);
+      // 内容不像占位文件的同名普通文件、以及别的程序的 .part 都不能删。
+      expect(userFile.existsSync(), isTrue);
+      expect(foreignPart.existsSync(), isTrue);
+    });
+
+    test('占位文件只按内容判断，不按文件名删除', () async {
+      final sameNameButReal = File(
+        p.join(downloadDirectory.path, 'fluxdo-reservation-real.pdf'),
+      )..writeAsStringSync('actual downloaded content');
+
+      final removed = await DownloadService.sweepStaleDownloadFilesIn(
+        downloadDirectory,
+      );
+
+      expect(removed, 0);
+      expect(sameNameButReal.existsSync(), isTrue);
+    });
+  });
 }

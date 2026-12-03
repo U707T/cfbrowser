@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:path/path.dart' as p;
 
 import '../../network_logger.dart';
@@ -27,24 +28,13 @@ class DohProxyService {
   // 共享状态
   int? _port;
   bool _isRunning = false;
-  bool? _currentEnableDoh;
-  bool? _currentGatewayMode;
-  String? _currentDohServer;
-  String? _currentDohServerEch;
-  String? _currentDohBootstrapSignature;
-  String? _currentDohAuthSignature;
-  bool? _currentPreferIPv6;
-  int? _currentPreferredPort;
-  String? _currentServerIp;
-  bool? _currentMitmConnect;
-  bool? _currentH2Mitm;
-  bool? _currentBrowserTls;
-  String? _currentUpstreamSignature;
-  String? _currentDohRoutesUrl;
-  String? _currentSelectMode;
 
-  /// 启动时带的自定义节点清单（拼成一个串比较）
-  String? _currentCustomNodes;
+  /// 本进程当前网关的启动参数快照，用于判断「配置变更是否必须重启」。
+  ///
+  /// 只包含启动期生效的参数；运行态参数（reportBearer / networkSig /
+  /// selectStateJson 等）不参与比较。R1：1.2.0 起新增的 extra_covered_hosts
+  /// 与 CA 切换曾漏在这张表外，导致保存加速范围/切换设备证书不重启网关。
+  DohProxyStartConfig? _currentStartConfig;
   String? _lastError;
   bool _processAuthRejected = false;
   // 进程模式下 stdout 打出的 DOH_ACCEL_UPDATE 行，等 App 取走
@@ -122,28 +112,36 @@ class DohProxyService {
       password: upstreamPassword,
       cipher: upstreamCipher,
     );
+    // 重启判定：把全部启动期参数拍成快照再比较。路由表/节点列表只是启动
+    // 时的种子，内容变了不重启；优选模式、自定义节点、加速范围、预连接主机、
+    // CA、分享测量、UA 与指纹缓存路径变了都必须重启（R1）。
+    final desiredConfig = DohProxyStartConfig.of(
+      preferredPort: preferredPort,
+      enableDoh: enableDoh,
+      preferIPv6: preferIPv6,
+      gatewayMode: gatewayMode,
+      dohServer: dohServer,
+      dohServerEch: dohServerEch,
+      dohBootstrapSignature: bootstrapSignature,
+      dohAuthSignature: authSignature,
+      serverIp: serverIp,
+      upstreamSignature: upstreamSignature,
+      caCertPem: caCertPem,
+      caKeyPem: caKeyPem,
+      mitmConnect: mitmConnect,
+      h2Mitm: h2Mitm,
+      browserTls: browserTls,
+      dohRoutesUrl: dohRoutesUrl,
+      selectMode: selectMode,
+      customNodes: customNodes,
+      shareMeasurements: shareMeasurements,
+      extraCoveredHosts: extraCoveredHosts,
+      preconnectHosts: preconnectHosts,
+      fingerprintCachePath: fingerprintCachePath,
+      webviewUserAgent: webviewUserAgent,
+    );
     if (_isRunning) {
-      final sameConfig =
-          _currentEnableDoh == enableDoh &&
-          _currentGatewayMode == gatewayMode &&
-          _currentDohServer == dohServer &&
-          _currentDohServerEch == dohServerEch &&
-          _currentDohBootstrapSignature == bootstrapSignature &&
-          _currentDohAuthSignature == authSignature &&
-          _currentPreferIPv6 == preferIPv6 &&
-          _currentPreferredPort == preferredPort &&
-          _currentServerIp == serverIp &&
-          _currentMitmConnect == mitmConnect &&
-          _currentH2Mitm == h2Mitm &&
-          _currentBrowserTls == browserTls &&
-          _currentUpstreamSignature == upstreamSignature &&
-          // 路由表 / 节点列表只是启动时的种子，内容变了不重启；只看接口地址
-          _currentDohRoutesUrl == dohRoutesUrl &&
-          // 优选模式、自定义节点变了要重启；share / bearer / networkSig / selectState /
-          // appVersion 都是运行态（有专门的 FFI 入口或只在启动时回灌），不触发重启
-          _currentSelectMode == selectMode &&
-          _currentCustomNodes == customNodes.join('\n');
-      if (sameConfig) {
+      if (_currentStartConfig == desiredConfig) {
         NetworkLogger.log('[DOH] 代理已在运行，端口: $_port');
         return true;
       }
@@ -154,8 +152,9 @@ class DohProxyService {
     _lastError = null;
 
     // 根据平台选择启动方式
+    final bool started;
     if (DohProxyFfi.isAvailable) {
-      final result = await _startWithFfi(
+      var result = await _startWithFfi(
         preferredPort,
         enableDoh,
         gatewayMode,
@@ -195,12 +194,13 @@ class DohProxyService {
         browserTls: browserTls,
         fingerprintCachePath: fingerprintCachePath,
         webviewUserAgent: webviewUserAgent,
+        startConfig: desiredConfig,
       );
       // 桌面平台 FFI 加载失败时，回退到进程模式
       if (!result && DohProxyFfi.canFallbackToProcess) {
         NetworkLogger.log('[DOH] FFI 启动失败，尝试进程模式');
         _lastError = null;
-        return _startWithProcess(
+        result = await _startWithProcess(
           preferredPort,
           enableDoh,
           gatewayMode,
@@ -223,11 +223,12 @@ class DohProxyService {
           dohRoutesUrl,
           selectMode: selectMode,
           customNodes: customNodes,
+          startConfig: desiredConfig,
         );
       }
-      return result;
+      started = result;
     } else {
-      return _startWithProcess(
+      started = await _startWithProcess(
         preferredPort,
         enableDoh,
         gatewayMode,
@@ -250,8 +251,12 @@ class DohProxyService {
         dohRoutesUrl,
         selectMode: selectMode,
         customNodes: customNodes,
+        startConfig: desiredConfig,
       );
     }
+    // 启动成功才记录快照；失败时保持 null，下次调用会重新尝试启动。
+    if (started) _currentStartConfig = desiredConfig;
+    return started;
   }
 
   /// 使用 FFI 启动代理（Android/iOS）
@@ -295,6 +300,7 @@ class DohProxyService {
     bool browserTls = false,
     String? fingerprintCachePath,
     String? webviewUserAgent,
+    required DohProxyStartConfig startConfig,
   }) async {
     try {
       return await _enqueueFfiOp(() async {
@@ -305,7 +311,6 @@ class DohProxyService {
             : '纯上游代理';
         NetworkLogger.log('[DOH] 使用 FFI 启动代理，模式: $mode');
 
-        _currentPreferredPort = port;
         await _ensureFfiStopped();
         final resultPort = await _callFfiStart(
           port: port,
@@ -357,35 +362,7 @@ class DohProxyService {
 
         _port = resultPort;
         _isRunning = true;
-        _currentEnableDoh = enableDoh;
-        _currentGatewayMode = gatewayMode;
-        _currentDohServer = dohServer;
-        _currentDohServerEch = dohServerEch;
-        _currentDohBootstrapSignature = _buildBootstrapSignature(
-          dohBootstrapIps,
-          dohEchBootstrapIps,
-        );
-        _currentDohAuthSignature = _buildAuthSignature(
-          dohAuthToken,
-          dohEchAuthToken,
-        );
-        _currentPreferIPv6 = preferIPv6;
-        _currentPreferredPort = port;
-        _currentServerIp = serverIp;
-        _currentMitmConnect = mitmConnect;
-        _currentH2Mitm = h2Mitm;
-        _currentBrowserTls = browserTls;
-        _currentUpstreamSignature = _buildUpstreamSignature(
-          protocol: upstreamProtocol,
-          host: upstreamHost,
-          port: upstreamPort,
-          username: upstreamUsername,
-          password: upstreamPassword,
-          cipher: upstreamCipher,
-        );
-        _currentDohRoutesUrl = dohRoutesUrl;
-        _currentSelectMode = selectMode;
-        _currentCustomNodes = customNodes.join('\n');
+        _currentStartConfig = startConfig;
         NetworkLogger.log('[DOH] FFI 代理已启动，端口: $_port');
         return true;
       });
@@ -418,9 +395,10 @@ class DohProxyService {
     bool mitmConnect,
     bool h2Mitm,
     String? dohRoutesUrl, {
-    // 进程模式不做本地优选，只记下模式和自定义节点让 sameConfig 比较稳定
+    // 进程模式不做本地优选，只记下模式和自定义节点让重启判定比较稳定
     String selectMode = 'off',
     List<String> customNodes = const [],
+    required DohProxyStartConfig startConfig,
   }) async {
     try {
       final executablePath = await _getExecutablePath();
@@ -524,34 +502,7 @@ class DohProxyService {
         if (match != null && !completed) {
           _port = int.tryParse(match.group(1) ?? '');
           _isRunning = true;
-          _currentEnableDoh = enableDoh;
-          _currentGatewayMode = gatewayMode;
-          _currentDohServer = dohServer;
-          _currentDohServerEch = dohServerEch;
-          _currentDohBootstrapSignature = _buildBootstrapSignature(
-            dohBootstrapIps,
-            dohEchBootstrapIps,
-          );
-          _currentDohAuthSignature = _buildAuthSignature(
-            dohAuthToken,
-            dohEchAuthToken,
-          );
-          _currentPreferIPv6 = preferIPv6;
-          _currentPreferredPort = preferredPort;
-          _currentServerIp = serverIp;
-          _currentMitmConnect = mitmConnect;
-          _currentH2Mitm = h2Mitm;
-          _currentUpstreamSignature = _buildUpstreamSignature(
-            protocol: upstreamProtocol,
-            host: upstreamHost,
-            port: upstreamPort,
-            username: upstreamUsername,
-            password: upstreamPassword,
-            cipher: upstreamCipher,
-          );
-          _currentDohRoutesUrl = dohRoutesUrl;
-          _currentSelectMode = selectMode;
-          _currentCustomNodes = customNodes.join('\n');
+          _currentStartConfig = startConfig;
           NetworkLogger.log('[DOH] 代理已启动，端口: $_port');
           completed = true;
           completer.complete(true);
@@ -647,22 +598,7 @@ class DohProxyService {
     _process = null;
     _port = null;
     _isRunning = false;
-    _currentEnableDoh = null;
-    _currentGatewayMode = null;
-    _currentDohServer = null;
-    _currentDohServerEch = null;
-    _currentDohBootstrapSignature = null;
-    _currentDohAuthSignature = null;
-    _currentPreferIPv6 = null;
-    _currentPreferredPort = null;
-    _currentServerIp = null;
-    _currentMitmConnect = null;
-    _currentH2Mitm = null;
-    _currentBrowserTls = null;
-    _currentUpstreamSignature = null;
-    _currentDohRoutesUrl = null;
-    _currentSelectMode = null;
-    _currentCustomNodes = null;
+    _currentStartConfig = null;
     // 注意：不清除 _lastError，保留用于 UI 展示
   }
 
@@ -1965,3 +1901,178 @@ void _ffiIsolateEntry(SendPort mainSendPort) {
 /// Backwards compatibility alias
 @Deprecated('Use DohProxyService instead')
 typedef EchProxyService = DohProxyService;
+
+/// 网关启动参数快照，用于判断「配置是否变化到必须重启」。
+///
+/// 设计要点：
+/// - 只放**启动期生效**的参数；运行态参数（reportBearer / networkSig /
+///   selectStateJson / appVersion 等）不参与比较，避免无意义重启；
+/// - 列表参数排序后比较，顺序变化不等于配置变化；
+/// - CA 只比较 SHA-256，不把私钥原文塞进比较/日志路径（审计 R1）；
+/// - 这是纯数据类，便于单测断言「只有 extraCoveredHosts 变化也要重启」。
+class DohProxyStartConfig {
+  const DohProxyStartConfig({
+    required this.preferredPort,
+    required this.enableDoh,
+    required this.preferIPv6,
+    required this.gatewayMode,
+    required this.dohServer,
+    required this.dohServerEch,
+    required this.dohBootstrapSignature,
+    required this.dohAuthSignature,
+    required this.serverIp,
+    required this.upstreamSignature,
+    required this.caSignature,
+    required this.mitmConnect,
+    required this.h2Mitm,
+    required this.browserTls,
+    required this.dohRoutesUrl,
+    required this.selectMode,
+    required this.customNodes,
+    required this.shareMeasurements,
+    required this.extraCoveredHosts,
+    required this.preconnectHosts,
+    required this.fingerprintCachePath,
+    required this.webviewUserAgent,
+  });
+
+  /// 从 [DohProxyService.start] 的原始入参构造快照。
+  factory DohProxyStartConfig.of({
+    required int preferredPort,
+    required bool enableDoh,
+    required bool preferIPv6,
+    required bool gatewayMode,
+    required String? dohServer,
+    required String? dohServerEch,
+    required String? dohBootstrapSignature,
+    required String? dohAuthSignature,
+    required String? serverIp,
+    required String? upstreamSignature,
+    required String? caCertPem,
+    required String? caKeyPem,
+    required bool mitmConnect,
+    required bool h2Mitm,
+    required bool browserTls,
+    required String? dohRoutesUrl,
+    required String selectMode,
+    required List<String> customNodes,
+    required bool shareMeasurements,
+    required List<String> extraCoveredHosts,
+    required List<String> preconnectHosts,
+    required String? fingerprintCachePath,
+    required String? webviewUserAgent,
+  }) {
+    return DohProxyStartConfig(
+      preferredPort: preferredPort,
+      enableDoh: enableDoh,
+      preferIPv6: preferIPv6,
+      gatewayMode: gatewayMode,
+      dohServer: dohServer,
+      dohServerEch: dohServerEch,
+      dohBootstrapSignature: dohBootstrapSignature,
+      dohAuthSignature: dohAuthSignature,
+      serverIp: serverIp,
+      upstreamSignature: upstreamSignature,
+      caSignature: caSignatureOf(caCertPem, caKeyPem),
+      mitmConnect: mitmConnect,
+      h2Mitm: h2Mitm,
+      browserTls: browserTls,
+      dohRoutesUrl: dohRoutesUrl,
+      selectMode: selectMode,
+      customNodes: customNodes.join('\n'),
+      shareMeasurements: shareMeasurements,
+      extraCoveredHosts: _sortedJoin(extraCoveredHosts),
+      preconnectHosts: _sortedJoin(preconnectHosts),
+      fingerprintCachePath: fingerprintCachePath,
+      webviewUserAgent: webviewUserAgent,
+    );
+  }
+
+  final int preferredPort;
+  final bool enableDoh;
+  final bool preferIPv6;
+  final bool gatewayMode;
+  final String? dohServer;
+  final String? dohServerEch;
+  final String? dohBootstrapSignature;
+  final String? dohAuthSignature;
+  final String? serverIp;
+  final String? upstreamSignature;
+
+  /// CA 证书 + 私钥的 SHA-256；两者都为空时为 null。
+  final String? caSignature;
+  final bool mitmConnect;
+  final bool h2Mitm;
+  final bool browserTls;
+  final String? dohRoutesUrl;
+  final String selectMode;
+  final String customNodes;
+  final bool shareMeasurements;
+  final String extraCoveredHosts;
+  final String preconnectHosts;
+  final String? fingerprintCachePath;
+  final String? webviewUserAgent;
+
+  /// CA 变更判定用的摘要；不直接比较私钥字符串。
+  static String? caSignatureOf(String? caCertPem, String? caKeyPem) {
+    if (caCertPem == null && caKeyPem == null) return null;
+    return sha256.convert(utf8.encode('$caCertPem\n$caKeyPem')).toString();
+  }
+
+  static String _sortedJoin(List<String> values) =>
+      ([...values]..sort()).join('\n');
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is DohProxyStartConfig &&
+        other.preferredPort == preferredPort &&
+        other.enableDoh == enableDoh &&
+        other.preferIPv6 == preferIPv6 &&
+        other.gatewayMode == gatewayMode &&
+        other.dohServer == dohServer &&
+        other.dohServerEch == dohServerEch &&
+        other.dohBootstrapSignature == dohBootstrapSignature &&
+        other.dohAuthSignature == dohAuthSignature &&
+        other.serverIp == serverIp &&
+        other.upstreamSignature == upstreamSignature &&
+        other.caSignature == caSignature &&
+        other.mitmConnect == mitmConnect &&
+        other.h2Mitm == h2Mitm &&
+        other.browserTls == browserTls &&
+        other.dohRoutesUrl == dohRoutesUrl &&
+        other.selectMode == selectMode &&
+        other.customNodes == customNodes &&
+        other.shareMeasurements == shareMeasurements &&
+        other.extraCoveredHosts == extraCoveredHosts &&
+        other.preconnectHosts == preconnectHosts &&
+        other.fingerprintCachePath == fingerprintCachePath &&
+        other.webviewUserAgent == webviewUserAgent;
+  }
+
+  @override
+  int get hashCode => Object.hashAll([
+    preferredPort,
+    enableDoh,
+    preferIPv6,
+    gatewayMode,
+    dohServer,
+    dohServerEch,
+    dohBootstrapSignature,
+    dohAuthSignature,
+    serverIp,
+    upstreamSignature,
+    caSignature,
+    mitmConnect,
+    h2Mitm,
+    browserTls,
+    dohRoutesUrl,
+    selectMode,
+    customNodes,
+    shareMeasurements,
+    extraCoveredHosts,
+    preconnectHosts,
+    fingerprintCachePath,
+    webviewUserAgent,
+  ]);
+}

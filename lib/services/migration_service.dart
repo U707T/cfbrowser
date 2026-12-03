@@ -357,8 +357,13 @@ class MigrationService {
   static const String _trashSuffix = '.trash';
 
   /// 后台清扫 Temporary 下的 `*.trash` 目录(v7/v8 rename 出来的,以及
-  /// 上次启动被杀断残留的)。递归删除跑在 [Isolate.run],主 isolate 与
-  /// 启动路径零负担;调用方应在首帧后空闲时机 unawaited 触发。
+  /// 上次启动被杀断残留的)。
+  ///
+  /// 只删本 App 白名单命名的待删目录（`<legacyCacheKey>.<millis>.trash`）：
+  /// 桌面端 temp 与同机其它程序共享，不能按后缀通吃（审计 03-2）。
+  ///
+  /// 递归删除跑在 [Isolate.run],主 isolate 与启动路径零负担;调用方应在
+  /// 首帧后空闲时机 unawaited 触发。
   static Future<void> purgeTrash() async {
     try {
       final tempDir = await getTemporaryDirectory();
@@ -366,7 +371,9 @@ class MigrationService {
       final deleted = await Isolate.run(() {
         var count = 0;
         for (final e in io.Directory(tempPath).listSync()) {
-          if (e is! io.Directory || !e.path.endsWith(_trashSuffix)) continue;
+          if (e is! io.Directory || !isAppTrashDirName(p.basename(e.path))) {
+            continue;
+          }
           try {
             e.deleteSync(recursive: true);
             count++;

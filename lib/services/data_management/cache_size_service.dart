@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -188,11 +189,15 @@ class CacheSizeService {
   }
 
   /// Temporary 下迁移产生的 `*.trash` 待删目录。
+  ///
+  /// 只认本 App 的命名白名单 `<legacyCacheKey>.<millis>.trash`：桌面端 temp
+  /// 是用户共享的 `%TEMP%` / `/tmp`，同机其它程序的 `*.trash` 不能算进来、
+  /// 更不能被清理掉（审计 03-2）。
   static Future<List<Directory>> _trashDirs(Directory tempDir) async {
     final result = <Directory>[];
     try {
       await for (final e in tempDir.list()) {
-        if (e is Directory && e.path.endsWith('.trash')) {
+        if (e is Directory && isAppTrashDirName(p.basename(e.path))) {
           result.add(e);
         }
       }

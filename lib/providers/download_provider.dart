@@ -24,25 +24,60 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
   /// 正在进行中的下载 CancelToken，key = item.id
   final Map<String, CancelToken> _cancelTokens = {};
 
+  /// 同一微秒内连续发起两条下载时的自增序号，保证 id 不撞。
+  int _idSeq = 0;
+
   /// Dio 的下载进度回调可能按网络分片高频触发。若每次都发布 Riverpod 状态，
   /// 下载页会反复重建整份列表，进度 Toast 也会在同一帧收到多次通知。
   final Map<String, int> _lastProgressPublishMicros = {};
   static const int _progressPublishIntervalMicros = 100000;
 
-  DownloadNotifier(this._prefs) : super(_load(_prefs));
+  DownloadNotifier(this._prefs) : super(_load(_prefs)) {
+    _reconcileInterruptedDownloads();
+  }
 
-  /// 从 SharedPreferences 加载列表
+  /// 从 SharedPreferences 加载列表。
+  ///
+  /// 逐条容错：一条坏记录（旧版本字段变化/手改过的 prefs）只跳过它自己，
+  /// 不能让整份下载历史变空（审计 🔵4）。
   static List<DownloadItem> _load(SharedPreferences prefs) {
     final jsonStr = prefs.getString(_storageKey);
     if (jsonStr == null) return [];
     try {
       final list = jsonDecode(jsonStr) as List;
-      return list
-          .map((e) => DownloadItem.fromJson(e as Map<String, dynamic>))
-          .toList();
+      final items = <DownloadItem>[];
+      for (final raw in list) {
+        if (raw is! Map) continue;
+        final item = _itemFromJson(Map<String, dynamic>.from(raw));
+        if (item != null) items.add(item);
+      }
+      return items;
     } catch (_) {
       return [];
     }
+  }
+
+  static DownloadItem? _itemFromJson(Map<String, dynamic> json) {
+    try {
+      return DownloadItem.fromJson(json);
+    } catch (e) {
+      debugPrint('[DownloadProvider] 跳过损坏的下载记录: $e');
+      return null;
+    }
+  }
+
+  /// 启动期对账：上次进程被杀/崩溃时留下的「下载中」记录不会有人再来改，
+  /// 统一改成失败（进度归零），让用户能重试（审计 02-1）。
+  void _reconcileInterruptedDownloads() {
+    if (!state.any((e) => e.status == DownloadItemStatus.downloading)) return;
+    state = [
+      for (final item in state)
+        item.status == DownloadItemStatus.downloading
+            ? item.copyWith(status: DownloadItemStatus.failed, progress: 0)
+            : item,
+    ];
+    _save();
+    debugPrint('[DownloadProvider] 已将上次中断的下载记录标记为失败');
   }
 
   /// 发起下载
@@ -68,7 +103,9 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     // 实际文件名可能带编号（如 "file (1).pdf"）
     var actualFileName = p.basename(savePath);
 
-    final id = DateTime.now().millisecondsSinceEpoch.toString();
+    // id 用「微秒 + 自增序号」：同一毫秒连下两条也不会撞，避免删记录/重试
+    // 时把另一条当成自己（审计 02-4）。
+    final id = '${DateTime.now().microsecondsSinceEpoch}-${_idSeq++}';
     final item = DownloadItem(
       id: id,
       url: url,
@@ -206,11 +243,15 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
   }
 
   /// 删除记录（同时删除本地文件）
+  ///
+  /// 找不到这条记录就直接返回：不能拿 `state.first` 顶替，否则连点重试时
+  /// 会删掉另一条已完成下载的文件（审计 02-4）。
   void removeById(String id) {
     _cancelTokens[id]?.cancel();
     _cancelTokens.remove(id);
-    final item = state.firstWhere((e) => e.id == id, orElse: () => state.first);
-    _deleteSavedFile(item);
+    final index = state.indexWhere((e) => e.id == id);
+    if (index < 0) return;
+    _deleteSavedFile(state[index]);
     state = state.where((e) => e.id != id).toList();
     _save();
   }

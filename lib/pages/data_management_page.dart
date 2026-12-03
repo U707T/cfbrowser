@@ -648,7 +648,9 @@ class DataBackupSection extends ConsumerWidget {
             ),
             FilledButton(
               onPressed: () => Navigator.pop(ctx, true),
-              child: Text(S.current.dataManagement_importAndRestart),
+              // 导入只写 prefs，不会重启也不会热刷新；文案不再承诺「重启」。
+              // 导入后需冷启动生效，这一点由上方 importWarning 说明（审计 03-1）。
+              child: Text(S.current.dataManagement_importData),
             ),
           ],
         ),

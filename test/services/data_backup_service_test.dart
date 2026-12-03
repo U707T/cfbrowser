@@ -1,8 +1,11 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:cfbrowser/services/data_management/data_backup_service.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   group('DataBackupService v2 反白名单', () {
     test('用户配置默认纳入(v1 白名单时代的漏备项)', () {
       const keys = [

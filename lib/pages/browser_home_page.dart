@@ -170,7 +170,11 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
 
   Future<void> _openForum() async {
     // 进论坛前先唤醒 linux.do 代理，避免首页 API 直连撞 DNS 污染。
-    await NetworkSettingsService.instance.leaveStandby();
+    final gatewayReady = await NetworkSettingsService.instance.leaveStandby();
+    if (!gatewayReady && mounted) {
+      // Y3：启动失败不能只留日志——这里给一次可见提示，网络设置里有详情。
+      ToastService.showError('本地加速网关启动失败，请到「网络设置」查看原因');
+    }
     if (mounted) widget.onOpenForum?.call();
   }
 
@@ -224,7 +228,6 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final serverIp = NetworkSettingsService.instance.current.serverIp;
     final history = ref.watch(webHistoryProvider);
     final tabsService = BrowserTabsService.instance;
 
@@ -393,35 +396,66 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
             ),
           ),
           const SizedBox(height: 16),
-          InkWell(
-            onTap: _openNetworkSettings,
-            borderRadius: BorderRadius.circular(8),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-              child: Row(
-                children: [
-                  Icon(
-                    Symbols.bolt_rounded,
-                    size: 16,
-                    color: theme.colorScheme.primary,
+          AnimatedBuilder(
+            // Y3：首页状态行消费网关运行/失败状态与优选赢家，启动失败要在
+            // 主路径可见，而不是只藏在「网络设置」一页里。
+            animation: Listenable.merge([
+              NetworkSettingsService.instance.notifier,
+              NetworkSettingsService.instance.selectStatusNotifier,
+            ]),
+            builder: (context, _) {
+              final service = NetworkSettingsService.instance;
+              final serverIp = service.current.serverIp;
+              final winnerIp = service.selectStatusNotifier.value?.winnerIp;
+              final failed = service.lastStartFailed;
+              final String text;
+              if (failed) {
+                text = '本地加速网关启动失败：点此查看网络设置';
+              } else if (service.proxyService.isRunning) {
+                text = winnerIp != null && winnerIp.isNotEmpty
+                    ? '本地加速网关运行中：出口 $winnerIp'
+                    : '本地加速网关运行中';
+              } else {
+                text = serverIp == null || serverIp.isEmpty
+                    ? 'Linux.do 加速：按需启用（仅站内）'
+                    : 'Linux.do 固定出口：$serverIp';
+              }
+              return InkWell(
+                onTap: _openNetworkSettings,
+                borderRadius: BorderRadius.circular(8),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 6,
+                    horizontal: 4,
                   ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      serverIp == null || serverIp.isEmpty
-                          ? 'Linux.do 加速：按需启用（仅站内）'
-                          : 'Linux.do 固定出口：$serverIp',
-                      style: theme.textTheme.bodySmall,
-                    ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        failed ? Symbols.error_rounded : Symbols.bolt_rounded,
+                        size: 16,
+                        color: failed
+                            ? theme.colorScheme.error
+                            : theme.colorScheme.primary,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          text,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: failed ? theme.colorScheme.error : null,
+                          ),
+                        ),
+                      ),
+                      Icon(
+                        Symbols.chevron_right_rounded,
+                        size: 16,
+                        color: theme.colorScheme.outline,
+                      ),
+                    ],
                   ),
-                  Icon(
-                    Symbols.chevron_right_rounded,
-                    size: 16,
-                    color: theme.colorScheme.outline,
-                  ),
-                ],
-              ),
-            ),
+                ),
+              );
+            },
           ),
           const SizedBox(height: 20),
           QuickAccessGrid(onOpen: _go),

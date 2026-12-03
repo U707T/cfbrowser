@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
@@ -7,6 +9,8 @@ import 'notification_task_handler.dart';
 /// 后台通知统一管理入口
 ///
 /// Android 用前台服务保活进程，主 Isolate 的 MessageBus 长轮询继续运行。
+/// 桌面端（Windows/Linux）没有该插件的实现，[enable]/[disable] 直接早返回，
+/// 避免 `MissingPluginException` 截断回前台恢复链（审计 03-3）。
 class BackgroundNotificationService {
   static final BackgroundNotificationService _instance =
       BackgroundNotificationService._internal();
@@ -20,19 +24,26 @@ class BackgroundNotificationService {
   Future<void> initialize() async {}
 
   /// 启用后台通知（App 切后台时调用）
+  ///
+  /// 早返回必须放在改 [_enabled] 之前：桌面端置真后再走 disable 会再次抛
+  /// 异常，把 `resumeFromBackground` 的恢复链整个截断。
   Future<void> enable(int userId) async {
+    if (!Platform.isAndroid) return;
     if (_enabled) return;
-    _enabled = true;
     debugPrint('[BackgroundNotification] 启用后台通知, userId=$userId');
     await _startAndroidForegroundService();
+    // 服务真正启动成功后再置位：启动抛错时下次回前台不会去 disable 一个
+    // 从未启用的服务。
+    _enabled = true;
   }
 
   /// 禁用后台通知（App 回前台时调用）
   Future<void> disable() async {
+    if (!Platform.isAndroid) return;
     if (!_enabled) return;
-    _enabled = false;
     debugPrint('[BackgroundNotification] 禁用后台通知');
     await _stopAndroidForegroundService();
+    _enabled = false;
   }
 
   bool get isEnabled => _enabled;

@@ -175,6 +175,9 @@ class DataBackupService {
   ///
   /// 导入侧同样过 [_shouldBackup]:v1 旧备份(白名单时代)与手改文件
   /// 里可能混着会话态/缓存 key,一律过滤。
+  ///
+  /// 先整表预校验再写入：任一 key 的类型不符时抛 [FormatException]，
+  /// 此时一个键都不会写，避免「导入失败但已留下半套设置」（审计 03-1）。
   static Future<void> importData(
     SharedPreferences prefs,
     Map<String, dynamic> backup,
@@ -182,14 +185,15 @@ class DataBackupService {
     final data = backup['data'] as Map<String, dynamic>?;
     if (data == null) throw FormatException(S.current.backup_missingDataField);
 
-    for (final entry in data.entries) {
-      final key = entry.key;
-      if (!_shouldBackup(key)) continue;
-      final item = entry.value as Map<String, dynamic>;
-      final type = item['type'] as String;
-      final value = item['value'];
+    // 阶段 1：全部转换成功才进入写入阶段。
+    final entries = _validateDataEntries(data);
+    final apiKeys = _validateApiKeys(backup['apiKeys']);
 
-      switch (type) {
+    // 阶段 2：写入 SharedPreferences。
+    for (final entry in entries) {
+      final key = entry.key;
+      final value = entry.value;
+      switch (entry.type) {
         case 'bool':
           await prefs.setBool(key, value as bool);
         case 'int':
@@ -199,23 +203,78 @@ class DataBackupService {
         case 'String':
           await prefs.setString(key, value as String);
         case 'StringList':
-          await prefs.setStringList(
-            key,
-            (value as List<dynamic>).cast<String>(),
-          );
+          await prefs.setStringList(key, (value as List<dynamic>).cast<String>());
       }
     }
 
     // 导入 API Key 到 SecureStorage
-    final apiKeys = backup['apiKeys'] as Map<String, dynamic>?;
-    if (apiKeys != null) {
-      for (final entry in apiKeys.entries) {
-        await _secureStorage.write(
-          key: '$_apiKeyPrefix${entry.key}',
-          value: entry.value as String,
-        );
-      }
+    for (final entry in apiKeys.entries) {
+      await _secureStorage.write(
+        key: '$_apiKeyPrefix${entry.key}',
+        value: entry.value,
+      );
     }
+  }
+
+  /// 校验并转换 prefs 数据段；返回可直接写入的条目（未知类型沿用旧行为跳过）。
+  static List<_ImportPrefEntry> _validateDataEntries(
+    Map<String, dynamic> data,
+  ) {
+    final result = <_ImportPrefEntry>[];
+    for (final entry in data.entries) {
+      final key = entry.key;
+      if (!_shouldBackup(key)) continue;
+      final raw = entry.value;
+      if (raw is! Map) {
+        throw FormatException('备份中「$key」的记录格式不正确');
+      }
+      final item = Map<String, dynamic>.from(raw);
+      final type = item['type'];
+      if (type is! String) {
+        throw FormatException('备份中「$key」缺少类型字段');
+      }
+      final value = item['value'];
+      switch (type) {
+        case 'bool':
+          if (value is! bool) throw _typeError(key, type);
+        case 'int':
+          if (value is! int) throw _typeError(key, type);
+        case 'double':
+          if (value is! num) throw _typeError(key, type);
+        case 'String':
+          if (value is! String) throw _typeError(key, type);
+        case 'StringList':
+          if (value is! List || value.any((e) => e is! String)) {
+            throw _typeError(key, type);
+          }
+        default:
+          // 未来版本新增的类型：旧客户端忽略，不影响其余设置。
+          continue;
+      }
+      result.add(_ImportPrefEntry(key, type, value));
+    }
+    return result;
+  }
+
+  static FormatException _typeError(String key, String type) =>
+      FormatException('备份中「$key」的值不是合法的 $type');
+
+  /// 校验 API Key 段；类型不符时在写入 prefs 之前就失败。
+  static Map<String, String> _validateApiKeys(Object? raw) {
+    if (raw == null) return const {};
+    if (raw is! Map) {
+      throw const FormatException('备份中的 API Key 段格式不正确');
+    }
+    final result = <String, String>{};
+    for (final entry in raw.entries) {
+      final key = entry.key;
+      final value = entry.value;
+      if (key is! String || value is! String) {
+        throw const FormatException('备份中的 API Key 段格式不正确');
+      }
+      result[key] = value;
+    }
+    return result;
   }
 
   /// 从文件路径读取并解析备份数据
@@ -234,4 +293,13 @@ class DataBackupService {
 
   /// 测试钩子:暴露备份判定(仅测试用)。
   static bool debugShouldBackup(String key) => _shouldBackup(key);
+}
+
+/// 预校验通过、等待写入 SharedPreferences 的一条偏好。
+class _ImportPrefEntry {
+  const _ImportPrefEntry(this.key, this.type, this.value);
+
+  final String key;
+  final String type;
+  final Object? value;
 }

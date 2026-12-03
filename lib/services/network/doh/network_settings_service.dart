@@ -499,7 +499,7 @@ class NetworkSettingsService {
   /// （默认 linux.do）或进入论坛时再 [leaveStandby]。用户显式改过 DoH
   /// 开关则沿用原行为。
   bool _standby = true;
-  Future<void>? _standbyExit;
+  Future<bool>? _standbyExit;
 
   bool get isStandby => _standby;
 
@@ -1201,20 +1201,31 @@ class NetworkSettingsService {
 
   /// 访问站内/进入论坛前调用：结束待命并确保本地代理已启动。
   /// 并发调用共享同一个 Future，避免 WebView 先于代理就绪开始加载。
-  Future<void> leaveStandby() {
+  ///
+  /// 返回网关是否真的可用：false 表示启动失败（[lastStartFailed]），调用方
+  /// 应在网页错误页/首页给出可见提示，而不是只留一条日志（审计 Y3）。
+  Future<bool> leaveStandby() {
     final existing = _standbyExit;
     if (existing != null) return existing;
-    if (!_standby) return Future<void>.value();
+    if (!_standby) {
+      // 已经结束过待命：别把「上次启动失败」永久算到后续调用头上，
+      // 但当前确实没在跑时仍如实返回 false。
+      return Future<bool>.value(
+        !_lastStartFailed && _rustProxyService.isRunning,
+      );
+    }
     _standby = false;
     final future = _doLeaveStandby();
     _standbyExit = future;
     return future;
   }
 
-  Future<void> _doLeaveStandby() async {
+  Future<bool> _doLeaveStandby() async {
+    var started = false;
     try {
       // startup: true 跳过 400ms 的 UI 等待，打开站内页/论坛时不用先顿一下。
       await _applyProxyState(startup: true);
+      started = !_lastStartFailed && _rustProxyService.isRunning;
     } catch (e) {
       // 启动失败就把待命标志放回去，下次访问站内时再试，而不是永久放弃。
       _standby = true;
@@ -1222,6 +1233,7 @@ class NetworkSettingsService {
     } finally {
       _standbyExit = null;
     }
+    return started;
   }
 
   Future<void> restartProxy() async {

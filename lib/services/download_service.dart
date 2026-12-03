@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -105,6 +106,66 @@ class DownloadService {
       }
     } catch (e) {
       debugPrint('[DownloadService] 写入分段下载状态失败: $e');
+    }
+  }
+
+  static const String _temporaryFilePrefix = '.fluxdo-download-';
+  static const String _temporaryFileSuffix = '.part';
+  static const String _reservationMarkerPrefix = 'fluxdo-reservation-';
+
+  /// 启动期对账：清理上次进程被杀/崩溃留下的下载临时文件与占位文件。
+  ///
+  /// 只删除本 App 命名的 `.fluxdo-download-*.part`，以及**内容**以
+  /// `fluxdo-reservation-` 开头的占位文件（按内容判断，不按扩展名/文件名，
+  /// 避免误删用户文件）。返回删除数量（审计 02-1）。
+  Future<int> sweepStaleDownloadFiles() async {
+    try {
+      final directory = await resolveDownloadDirectory();
+      return await sweepStaleDownloadFilesIn(directory);
+    } catch (e) {
+      debugPrint('[DownloadService] 清扫下载残留失败: $e');
+      return 0;
+    }
+  }
+
+  @visibleForTesting
+  static Future<int> sweepStaleDownloadFilesIn(Directory directory) async {
+    if (!await directory.exists()) return 0;
+    var removed = 0;
+    try {
+      await for (final entity in directory.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = p.basename(entity.path);
+        final isTemporary =
+            name.startsWith(_temporaryFilePrefix) &&
+            name.endsWith(_temporaryFileSuffix);
+        if (!isTemporary && !await _hasReservationMarker(entity)) continue;
+        try {
+          await entity.delete();
+          removed++;
+        } catch (e) {
+          debugPrint('[DownloadService] 删除下载残留失败 $name: $e');
+        }
+      }
+    } catch (e) {
+      debugPrint('[DownloadService] 遍历下载目录失败: $e');
+    }
+    return removed;
+  }
+
+  static Future<bool> _hasReservationMarker(File file) async {
+    try {
+      final raf = await file.open();
+      try {
+        final bytes = await raf.read(_reservationMarkerPrefix.length + 8);
+        return utf8
+            .decode(bytes, allowMalformed: true)
+            .startsWith(_reservationMarkerPrefix);
+      } finally {
+        await raf.close();
+      }
+    } catch (_) {
+      return false;
     }
   }
 

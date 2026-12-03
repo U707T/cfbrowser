@@ -413,6 +413,9 @@ Future<void> main(List<String> args) async {
 
   // 初始化下载服务（依赖网络栈已就绪）
   DownloadService().initialize();
+  // 启动期对账：清掉上次进程被杀/崩溃留下的下载临时文件与占位文件；
+  // 下载记录里的「下载中」由 DownloadNotifier 构造时改成失败（审计 02-1）。
+  unawaited(DownloadService().sweepStaleDownloadFiles());
 
   // 冷启动自动清除图片缓存（如果用户开启了该选项）
   if (prefs.getBool('pref_clear_cache_on_exit') == true) {

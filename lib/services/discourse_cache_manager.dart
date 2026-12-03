@@ -27,6 +27,23 @@ const List<String> kLegacyImageCacheKeys = [
 /// 旧 emoji 缓存的 cacheKey(仅供迁移/清理引用)。
 const String kLegacyEmojiCacheKey = 'emojiImageCache';
 
+final RegExp _trashDirNamePattern = RegExp(r'^\d+$');
+
+/// 是否为本 App 迁移产生的待删目录名：`<legacyCacheKey>.<millis>.trash`。
+///
+/// 桌面端 `getTemporaryDirectory()` 就是用户的 `%TEMP%` / `/tmp`，同机其它
+/// 程序也可能有 `*.trash` 目录。清理/统计只认这套白名单，避免删到别人的
+/// 文件（审计 03-2）。
+bool isAppTrashDirName(String name) {
+  const suffix = '.trash';
+  if (!name.endsWith(suffix)) return false;
+  final trimmed = name.substring(0, name.length - suffix.length);
+  final dot = trimmed.lastIndexOf('.');
+  if (dot <= 0) return false;
+  if (!_trashDirNamePattern.hasMatch(trimmed.substring(dot + 1))) return false;
+  return kLegacyImageCacheKeys.contains(trimmed.substring(0, dot));
+}
+
 /// 检查 URL 是否指向 AVIF 图片
 bool _isAvifUrl(String url) {
   try {

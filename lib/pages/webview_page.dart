@@ -18,6 +18,7 @@ import '../services/browser/browser_search_engine.dart';
 import '../services/browser/browser_url.dart';
 import '../services/browser/browser_webview_tuning.dart';
 import '../services/network/doh/network_settings_service.dart';
+import '../services/navigation/app_route_observer.dart';
 import '../utils/frame_jank_monitor.dart';
 import '../utils/link_launcher.dart';
 import '../services/deep_link_service.dart';
@@ -41,6 +42,7 @@ import '../l10n/s.dart';
 import '../utils/dialog_utils.dart';
 import 'bookmark_list_page.dart';
 import 'my_browser_page.dart';
+import 'network_settings_page/network_settings_page.dart';
 
 /// 通用内置浏览器页面。
 ///
@@ -131,7 +133,10 @@ class WebViewPage extends ConsumerStatefulWidget {
 }
 
 class _WebViewPageState extends ConsumerState<WebViewPage>
-    with WebViewRenderGoneState<WebViewPage>, WidgetsBindingObserver {
+    with
+        WebViewRenderGoneState<WebViewPage>,
+        WidgetsBindingObserver,
+        RouteAware {
   InAppWebViewController? _controller;
   bool _isLoading = true;
   String _currentUrl = '';
@@ -208,6 +213,15 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   Timer? _sessionTokenReconcileTimer;
   static const Duration _sessionTokenReconcileInterval = Duration(seconds: 60);
 
+  /// 本页是否还在导航栈顶。
+  ///
+  /// 浏览器页允许叠加（从书签/历史/我的浏览器再 push 一个 WebViewPage），
+  /// 被盖住的那页 `MaterialPageRoute` 默认 keep 住整棵子树。非当前路由时必须
+  /// 停掉 60s 会话对账定时器、跳过全局标签列表触发的整页 setState，否则
+  /// 两个 WebView 同时活着、不可见页还在写 cookie（审计 02-2）。
+  bool _isCurrentRoute = true;
+  ModalRoute<dynamic>? _subscribedRoute;
+
   @override
   void initState() {
     super.initState();
@@ -265,6 +279,34 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     FrameJankMonitor.logEvent('WEBVIEW', 'WebViewPage mount');
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route != null && !identical(route, _subscribedRoute)) {
+      if (_subscribedRoute != null) appRouteObserver.unsubscribe(this);
+      appRouteObserver.subscribe(this, route);
+      _subscribedRoute = route;
+    }
+    _isCurrentRoute = route?.isCurrent ?? true;
+  }
+
+  @override
+  void didPushNext() {
+    // 上层页面（书签/历史/我的浏览器/新 WebViewPage）盖住本页：停掉 60s
+    // 会话对账，避免不可见 WebView 继续写 cookie。
+    _isCurrentRoute = false;
+    _sessionTokenReconcileTimer?.cancel();
+    _sessionTokenReconcileTimer = null;
+  }
+
+  @override
+  void didPopNext() {
+    _isCurrentRoute = true;
+    _syncSessionReconcileTimer(_currentUrl);
+    if (mounted) setState(() {});
+  }
+
   /// 系统返回手势是否应由本页接管：本页在前台，且有网页历史或标签历史可回退。
   ///
   /// 只在同一个函数里判定，认领与提交共用，避免出现「认领了却什么都不做」。
@@ -295,6 +337,10 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   void dispose() {
     FrameJankMonitor.logEvent('WEBVIEW', 'WebViewPage dispose');
     WidgetsBinding.instance.removeObserver(this);
+    if (_subscribedRoute != null) {
+      appRouteObserver.unsubscribe(this);
+      _subscribedRoute = null;
+    }
     // 先摘掉自己的监听，再写回滚动位置：updateScroll 会通知标签列表，
     // 不能让它在本页 dispose 途中回调 setState。
     _tabs.tabs.removeListener(_onTabsChanged);
@@ -335,7 +381,9 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   }
 
   void _onTabsChanged() {
-    if (!mounted) return;
+    // 被上层页面盖住时不重建整页：旧 WebView 不可见，不该为别人的
+    // 标题/导航/滚动保存反复 setState。
+    if (!mounted || !_isCurrentRoute) return;
     setState(() {});
   }
 
@@ -452,6 +500,18 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     return BrowserScopeService.instance.covers(host);
   }
 
+  /// 加速范围内的页面加载前唤醒本地网关。
+  ///
+  /// 启动失败不再悄悄直连：记一条日志，[_buildErrorPage] 会读取
+  /// [NetworkSettingsService.lastStartFailed] 把失败原因和入口显示出来
+  /// （审计 Y3）。
+  Future<void> _ensureGatewayStarted(String url) async {
+    final ready = await NetworkSettingsService.instance.leaveStandby();
+    if (!ready) {
+      debugPrint('[WebViewPage] 本地加速网关启动失败，页面将直连: $url');
+    }
+  }
+
   /// 站内 URL 首次出现时启动 WebViewUse（无痕标签永远不启动）。
   void _ensureWebViewUse(String url) {
     if (_isPrivate || !_isSiteUrl(url)) return;
@@ -472,6 +532,13 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   void _syncSessionReconcileTimer(String url) {
     if (_isPrivate || _webViewUse == null) return;
     if (!_isSiteUrl(url)) {
+      _sessionTokenReconcileTimer?.cancel();
+      _sessionTokenReconcileTimer = null;
+      return;
+    }
+    // 被上层页面盖住时先不建定时器：不可见页面没必要每 60s 对账写 cookie。
+    // didPopNext 会重新调用本方法恢复。
+    if (!_isCurrentRoute) {
       _sessionTokenReconcileTimer?.cancel();
       _sessionTokenReconcileTimer = null;
       return;
@@ -845,6 +912,10 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                                     !_sameDocument(url, _currentUrl)) {
                                   return null;
                                 }
+                                // 被上层页面盖住时忽略滚动上报：不可见页
+                                // 不该继续“假装用户在看”，也不该吞掉回退
+                                // 后的位置恢复判定。
+                                if (!_isCurrentRoute) return null;
                                 _scrollY = y;
                                 _scrollReportedSinceLoad = true;
                                 return null;
@@ -866,8 +937,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               // 站内页面先把本地代理从待命唤醒，再做 cookie
                               // 重灌/加载；站外页面完全不动代理。
                               if (_isAcceleratedUrl(initialUrl)) {
-                                await NetworkSettingsService.instance
-                                    .leaveStandby();
+                                await _ensureGatewayStarted(initialUrl);
                               }
                               // 等使用期的准备（重灌）完成再加载；准备失败
                               // 也照常加载（取代 RawSetCookieQueue.flush）
@@ -897,9 +967,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               return;
                             }
                             if (_isAcceleratedUrl(urlString)) {
-                              unawaited(
-                                NetworkSettingsService.instance.leaveStandby(),
-                              );
+                              unawaited(_ensureGatewayStarted(urlString));
                             }
                             _ensureWebViewUse(urlString);
                             _syncSessionReconcileTimer(urlString);
@@ -1324,6 +1392,28 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
               overflow: TextOverflow.ellipsis,
             ),
           ],
+          // Y3：范围内站点打不开时，如果是本地加速网关没起来，必须给出
+          // 明确线索和一跳入口，否则会被误判成站点/网络故障。
+          if (NetworkSettingsService.instance.lastStartFailed &&
+              _isAcceleratedUrl(failure.url)) ...[
+            const SizedBox(height: 12),
+            Text(
+              '本地加速网关启动失败，范围内站点无法加速。去网络设置查看原因。',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.error,
+              ),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const NetworkSettingsPage()),
+              ),
+              icon: const Icon(Symbols.settings_rounded, size: 18),
+              label: const Text('检查网络设置'),
+            ),
+          ],
           const SizedBox(height: 24),
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
@@ -1505,7 +1595,10 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
         }
       },
       onCloseAll: () {
-        if (mounted) Navigator.of(context).pop();
+        // 标签已经全部关闭：只 pop 一层会退回被压住的旧 WebView 页，
+        // 出现「有页面无标签」。直接退回根路由（与“主页”按钮一致）。
+        if (!mounted) return;
+        Navigator.of(context).popUntil((route) => route.isFirst);
       },
     );
   }
@@ -1714,7 +1807,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
       if (scheme == 'http' || scheme == 'https') {
         final urlString = url.toString();
         if (_isAcceleratedUrl(urlString)) {
-          await NetworkSettingsService.instance.leaveStandby();
+          await _ensureGatewayStarted(urlString);
         }
         _ensureWebViewUse(urlString);
       }
@@ -1830,7 +1923,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     if (controller == null) return;
     try {
       if (_isAcceleratedUrl(url)) {
-        await NetworkSettingsService.instance.leaveStandby();
+        await _ensureGatewayStarted(url);
       }
       _ensureWebViewUse(url);
       _pendingTraversalTarget = null;
