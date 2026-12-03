@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/browser_tab.dart';
+import '../models/web_history_item.dart';
 import '../providers/read_later_provider.dart' show appReadyProvider;
 import '../providers/web_history_provider.dart';
 import '../services/browser/browser_tabs_service.dart';
@@ -46,6 +47,7 @@ class BrowserHomePage extends ConsumerStatefulWidget {
 class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
   final _urlController = TextEditingController();
   final _focusNode = FocusNode();
+  List<WebHistoryItem> _urlSuggestions = const [];
 
   @override
   void initState() {
@@ -71,7 +73,34 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
     super.dispose();
   }
 
+  void _updateSuggestions(String query) {
+    final value = query.trim().toLowerCase();
+    if (value.length < 2) {
+      if (mounted && _urlSuggestions.isNotEmpty) {
+        setState(() => _urlSuggestions = const []);
+      }
+      return;
+    }
+    final results = ref
+        .read(webHistoryProvider)
+        .where((item) {
+          return item.url.toLowerCase().contains(value) ||
+              item.title.toLowerCase().contains(value);
+        })
+        .take(6)
+        .toList();
+    if (!mounted) return;
+    setState(() => _urlSuggestions = results);
+  }
+
+  void _selectSuggestion(WebHistoryItem item) {
+    _urlController.text = item.url;
+    _urlController.selection = TextSelection.collapsed(offset: item.url.length);
+    _go(item.url);
+  }
+
   void _go(String raw) {
+    setState(() => _urlSuggestions = const []);
     final url = BrowserUrl.normalize(
       raw,
       template: BrowserSearchEngineService.instance.template,
@@ -382,6 +411,7 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
             keyboardType: TextInputType.url,
             textInputAction: TextInputAction.go,
             autocorrect: false,
+            onChanged: _updateSuggestions,
             onSubmitted: _go,
             decoration: InputDecoration(
               hintText: '输入网址或搜索词',
@@ -395,6 +425,31 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
               ),
             ),
           ),
+          if (_urlSuggestions.isNotEmpty)
+            Card(
+              margin: const EdgeInsets.only(top: 6),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final item in _urlSuggestions)
+                    ListTile(
+                      dense: true,
+                      leading: const Icon(Symbols.history_rounded),
+                      title: Text(
+                        item.title.isEmpty ? item.url : item.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: Text(
+                        item.url,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      onTap: () => _selectSuggestion(item),
+                    ),
+                ],
+              ),
+            ),
           const SizedBox(height: 16),
           AnimatedBuilder(
             // Y3：首页状态行消费网关运行/失败状态与优选赢家，启动失败要在
