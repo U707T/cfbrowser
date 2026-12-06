@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -53,8 +54,19 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
       }
       return items;
     } catch (_) {
+      // 整表 JSON 坏掉：先把原串另存一份再当空表，否则下一次 _save() 会用
+      // 空表覆盖原始数据，用户历史/书签就永久丢了（🔵2）。
+      _preserveCorruptJson(prefs, jsonStr);
       return [];
     }
+  }
+
+  /// 把损坏的原始 JSON 备份到 `<key>_corrupt_<millis>`，保留现场（🔵2）。
+  static void _preserveCorruptJson(SharedPreferences prefs, String raw) {
+    final backupKey =
+        '${_storageKey}_corrupt_${DateTime.now().millisecondsSinceEpoch}';
+    unawaited(prefs.setString(backupKey, raw).then((_) {}, onError: (Object _) {}));
+    debugPrint('[DownloadProvider] 下载记录 JSON 损坏，已备份到 $backupKey');
   }
 
   static DownloadItem? _itemFromJson(Map<String, dynamic> json) {

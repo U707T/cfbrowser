@@ -62,6 +62,25 @@ void main() {
 
       expect(notifier.state.single.id, 'good');
     });
+
+    test('整表 JSON 损坏：先备份原始串再当空表，避免被空表覆盖（🔵2）', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      const corrupt = '[{"id": "x" 坏掉的 json';
+      await prefs.setString('download_items', corrupt);
+
+      final notifier = DownloadNotifier(prefs);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(notifier.state, isEmpty);
+      final backupKey = prefs
+          .getKeys()
+          .where((key) => key.startsWith('download_items_corrupt_'))
+          .single;
+      expect(prefs.getString(backupKey), corrupt);
+      // 原始键位仍是坏数据，但备份已经保住了现场
+      expect(prefs.getString('download_items'), corrupt);
+    });
   });
 
   group('removeById（02-4）', () {

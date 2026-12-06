@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 // ignore: depend_on_referenced_packages
@@ -27,8 +28,20 @@ class WebHistoryNotifier extends StateNotifier<List<WebHistoryItem>> {
           .map((e) => WebHistoryItem.fromJson(e as Map<String, dynamic>))
           .toList();
     } catch (_) {
+      // 整表 JSON 坏掉：先把原串另存一份再当空表，否则下一次 _save() 会用空表
+      // 覆盖原始数据，浏览历史就永久丢了（🔵2）。
+      _preserveCorruptJson(prefs, jsonStr);
       return [];
     }
+  }
+
+  /// 把损坏的原始 JSON 备份到 `<key>_corrupt_<millis>`，保留现场（🔵2）。
+  static void _preserveCorruptJson(SharedPreferences prefs, String raw) {
+    final backupKey =
+        '${_storageKey}_corrupt_${DateTime.now().millisecondsSinceEpoch}';
+    unawaited(
+      prefs.setString(backupKey, raw).then((_) {}, onError: (Object _) {}),
+    );
   }
 
   /// 记录一条浏览历史

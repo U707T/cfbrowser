@@ -11,6 +11,7 @@ import '../providers/web_history_provider.dart';
 import '../services/browser/browser_tabs_service.dart';
 import '../services/browser/browser_search_engine.dart';
 import '../services/browser/browser_url.dart';
+import '../services/browser/browser_url_suggestions.dart';
 import '../services/browser_trust_coordinator.dart';
 import '../services/connectivity_service.dart';
 import '../services/deep_link_service.dart';
@@ -47,11 +48,15 @@ class BrowserHomePage extends ConsumerStatefulWidget {
 class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
   final _urlController = TextEditingController();
   final _focusNode = FocusNode();
+  final _scrollController = ScrollController();
   List<WebHistoryItem> _urlSuggestions = const [];
 
   @override
   void initState() {
     super.initState();
+    // 失焦、滚动首页时收起补全建议（🔵1）
+    _focusNode.addListener(_onFocusChanged);
+    _scrollController.addListener(_onListScrolled);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       // 浏览器首页现在是启动页：这些原本由 MainPage/OnboardingGate 做的
@@ -70,7 +75,21 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
   void dispose() {
     _urlController.dispose();
     _focusNode.dispose();
+    _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onFocusChanged() {
+    if (!_focusNode.hasFocus && _urlSuggestions.isNotEmpty && mounted) {
+      setState(() => _urlSuggestions = const []);
+    }
+  }
+
+  /// 首页一滚动就收起补全建议，避免挡住下面的内容（🔵1）。
+  void _onListScrolled() {
+    if (_scrollController.offset > 4 && _urlSuggestions.isNotEmpty && mounted) {
+      setState(() => _urlSuggestions = const []);
+    }
   }
 
   void _updateSuggestions(String query) {
@@ -81,14 +100,11 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
       }
       return;
     }
-    final results = ref
-        .read(webHistoryProvider)
-        .where((item) {
-          return item.url.toLowerCase().contains(value) ||
-              item.title.toLowerCase().contains(value);
-        })
-        .take(6)
-        .toList();
+    // 只读本地历史；主机名前缀命中优先于 URL/标题包含（🔵1）
+    final results = rankBrowserUrlSuggestions(
+      ref.read(webHistoryProvider),
+      value,
+    );
     if (!mounted) return;
     setState(() => _urlSuggestions = results);
   }
@@ -199,8 +215,10 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
 
   Future<void> _openForum() async {
     // 进论坛前先唤醒 linux.do 代理，避免首页 API 直连撞 DNS 污染。
-    final gatewayReady = await NetworkSettingsService.instance.leaveStandby();
-    if (!gatewayReady && mounted) {
+    final gatewayResult = await NetworkSettingsService.instance.leaveStandby();
+    // 只有真的启动失败才提示；「按设计不需要跑」（DoH 关闭 / VPN 让路）
+    // 是正常路径，以前会被误报成失败（🟡4）。
+    if (gatewayResult == GatewayStandbyResult.failed && mounted) {
       // Y3：启动失败不能只留日志——这里给一次可见提示，网络设置里有详情。
       ToastService.showError('本地加速网关启动失败，请到「网络设置」查看原因');
     }
@@ -403,6 +421,7 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
         ],
       ),
       body: ListView(
+        controller: _scrollController,
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           TextField(
