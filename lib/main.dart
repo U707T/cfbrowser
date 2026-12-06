@@ -75,6 +75,7 @@ import 'services/deep_link_service.dart';
 import 'services/windows_protocol_registrar_stub.dart'
     if (dart.library.ffi) 'services/windows_protocol_registrar_io.dart';
 import 'services/background/background_notification_service.dart';
+import 'services/background/keepalive_health.dart';
 import 'services/message_bus_service.dart';
 import 'services/connectivity_service.dart';
 import 'services/log/json_file_handler.dart';
@@ -1436,6 +1437,13 @@ class _MainPageState extends ConsumerState<MainPage>
       },
     );
     if (!mounted) return;
+    // B5：回前台时把「上次后台保活失败」提示一次（诊断页仍有完整日志）。
+    final keepAliveFailure = KeepAliveHealth.takePendingNotice();
+    if (keepAliveFailure != null) {
+      ToastService.showInfo(
+        '上次后台保活失败，后台通知可能延迟（${keepAliveFailure.stage}）；详见应用日志',
+      );
+    }
     unawaited(_checkClipboardTopicLink());
   }
 
@@ -1524,11 +1532,25 @@ class _MainPageState extends ConsumerState<MainPage>
         // 先启动前台服务，确保进程不被杀死
         await BackgroundNotificationService().enable(user.id);
       }
-      // 服务就绪后再切换轮询模式
+    } catch (e, st) {
+      // B5：Android 12+ 前台服务被拒等失败不再静默——写结构化日志
+      //（诊断页可按 lifecycle 筛选），并留一条回前台提示。
+      KeepAliveHealth.reportFailure(
+        stage: 'enable_foreground_service',
+        error: e,
+        stackTrace: st,
+      );
+    }
+    // 服务就绪后再切换轮询模式。B5：移出上面的 try，保活失败也要切到后台
+    // 轮询，不能因为前台服务异常就让整个后台轮询不执行。
+    try {
       MessageBusService().enterBackgroundMode();
-    } catch (e) {
-      // 自签名应用可能不支持 BGTaskScheduler，静默忽略
-      debugPrint('[MainPage] 进入后台失败: $e');
+    } catch (e, st) {
+      KeepAliveHealth.reportFailure(
+        stage: 'enter_background_mode',
+        error: e,
+        stackTrace: st,
+      );
     }
   }
 
