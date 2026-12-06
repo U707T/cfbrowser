@@ -182,8 +182,33 @@ class _DohSettingsCardInner extends StatelessWidget {
                 showLoading,
                 standby,
               ),
+              // 桌面预览回退到进程模式：范围/证书/指纹等启动参数不会下发（🟡7）
+              if (service.proxyIsProcessMode)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Icon(
+                        Symbols.info_rounded,
+                        size: 16,
+                        color: theme.colorScheme.tertiary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '桌面预览：当前回退为进程模式（doh_proxy_bin），'
+                          '加速范围、设备证书、浏览器指纹等参数不会下发。',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               if (!isRunning && !isApplying && service.lastStartFailed)
-                _buildFailureHint(context, theme, service, proxyService),
+                _buildFailureHint(context, theme, proxyService),
             ],
           ),
 
@@ -205,6 +230,29 @@ class _DohSettingsCardInner extends StatelessWidget {
         ],
       ],
     );
+  }
+
+  /// 真正重启网关并给出结果反馈（🟡1）。
+  ///
+  /// `restartProxy()` 现在会先 stop 再应用启动参数并返回真实结果；按钮如果
+  /// 忽略返回值，用户点「重启」后仍然分不清是成功、没跑起来还是失败。
+  Future<void> _restartProxyWithFeedback(BuildContext context) async {
+    final ok = await NetworkSettingsService.instance.restartProxy();
+    if (!context.mounted) return;
+    if (ok) {
+      ToastService.showInfo(context.l10n.dohSettings_proxyRunning);
+    } else {
+      ToastService.showError(context.l10n.dohSettings_proxyStartFailed);
+    }
+  }
+
+  /// 结束待命（手动「立即启动」）并按三态结果给反馈（🟡4）。
+  Future<void> _leaveStandbyWithFeedback(BuildContext context) async {
+    final result = await NetworkSettingsService.instance.leaveStandby();
+    if (!context.mounted) return;
+    if (result == GatewayStandbyResult.failed) {
+      ToastService.showError(context.l10n.dohSettings_proxyStartFailed);
+    }
   }
 
   Widget _buildStatusArea(
@@ -275,7 +323,9 @@ class _DohSettingsCardInner extends StatelessWidget {
           if (isRunning) ...[
             const Spacer(),
             IconButton(
-              onPressed: isApplying ? null : service.restartProxy,
+              onPressed: isApplying
+                  ? null
+                  : () => _restartProxyWithFeedback(context),
               icon: const Icon(Symbols.refresh_rounded, size: 20),
               tooltip: context.l10n.dohSettings_restartProxy,
               visualDensity: VisualDensity.compact,
@@ -284,7 +334,9 @@ class _DohSettingsCardInner extends StatelessWidget {
           if (standby) ...[
             const Spacer(),
             TextButton(
-              onPressed: isApplying ? null : service.leaveStandby,
+              onPressed: isApplying
+                  ? null
+                  : () => _leaveStandbyWithFeedback(context),
               child: Text(context.l10n.dohSettings_startNow),
             ),
           ],
@@ -296,7 +348,6 @@ class _DohSettingsCardInner extends StatelessWidget {
   Widget _buildFailureHint(
     BuildContext context,
     ThemeData theme,
-    NetworkSettingsService service,
     dynamic proxyService,
   ) {
     return Padding(
@@ -321,7 +372,9 @@ class _DohSettingsCardInner extends StatelessWidget {
                 ),
               ),
               TextButton(
-                onPressed: isApplying ? null : service.restartProxy,
+                onPressed: isApplying
+                    ? null
+                    : () => _restartProxyWithFeedback(context),
                 child: Text(context.l10n.common_retry),
               ),
             ],

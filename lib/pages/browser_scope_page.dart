@@ -60,13 +60,23 @@ class _BrowserScopePageState extends State<BrowserScopePage> {
       await NetworkSettingsService.instance.setServerIp(
         ip.isEmpty ? null : ip,
       );
-      // 范围与出口 IP 都是网关启动参数，改完必须重启才生效
-      await NetworkSettingsService.instance.restartProxy();
+      // 范围与出口 IP 都是网关启动参数，改完必须重启才生效。
+      // restartProxy 现在会真的 stop + start，并返回真实结果（🟡1）。
+      final restarted = await NetworkSettingsService.instance.restartProxy();
+      final processMode =
+          NetworkSettingsService.instance.proxyIsProcessMode;
       if (!mounted) return;
       _hostsController.text = hosts.join('\n');
-      messenger?.showSnackBar(
-        SnackBar(content: Text('已保存，网关已重启：${hosts.join('、')}')),
-      );
+      // 桌面进程模式不支持下发范围：要明确说「不生效」，不能假报已重启（🟡7）。
+      final String message;
+      if (processMode) {
+        message = '已保存，但当前桌面预览为进程模式：加速范围不会生效（详见网络设置）';
+      } else if (restarted) {
+        message = '已保存，网关已重启：${hosts.join('、')}';
+      } else {
+        message = '设置已保存，但网关未启动（原因见网络设置）';
+      }
+      messenger?.showSnackBar(SnackBar(content: Text(message)));
     } catch (e) {
       if (!mounted) return;
       messenger?.showSnackBar(SnackBar(content: Text('保存失败：$e')));
@@ -101,6 +111,24 @@ class _BrowserScopePageState extends State<BrowserScopePage> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          // 桌面预览回退到进程模式时，本页设置不会下发到网关，先说明清楚（🟡7）。
+          if (NetworkSettingsService.instance.proxyIsProcessMode) ...[
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.errorContainer.withValues(alpha: 0.5),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                '当前桌面预览回退为进程模式（doh_proxy_bin）：加速范围、设备证书、'
+                '浏览器指纹等启动参数不会下发，修改本页范围不会生效。',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onErrorContainer,
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           Text('加速域名', style: theme.textTheme.titleSmall),
           const SizedBox(height: 4),
           Text(
