@@ -300,14 +300,35 @@ class WebViewSettings {
   if (window.__cfbrowserScrollReporter) return;
   window.__cfbrowserScrollReporter = true;
   var timer = null;
+  // 阅读位置恢复（程序化滚动）的标记：恢复后短时间内的第一次上报标成
+  // programmatic，Dart 侧据此不把它当成「用户自己滚过」，否则 700ms 补滚
+  // 会被自己触发的 scroll 上报挡掉（审计 🟡2）。
+  window.__cfbrowserProgrammaticScrollUntil = 0;
+  window.__cfbrowserRestoreScroll = function (y) {
+    window.__cfbrowserProgrammaticScrollUntil = Date.now() + 1000;
+    try { window.scrollTo(0, y); } catch (e) {}
+  };
+  // 用户一旦真正操作（滚轮/触摸/按键），程序化标记立即作废
+  ['wheel', 'touchmove', 'keydown'].forEach(function (name) {
+    try {
+      window.addEventListener(name, function () {
+        window.__cfbrowserProgrammaticScrollUntil = 0;
+      }, { passive: true });
+    } catch (e) {}
+  });
   function report() {
     timer = null;
     try {
       var y = window.scrollY || 0;
       if (!(y > 0)) y = 0;
+      var programmatic =
+          Date.now() <= (window.__cfbrowserProgrammaticScrollUntil || 0);
+      // 一次性标记：本次上报消费掉，后续滚动仍按用户行为计
+      if (programmatic) window.__cfbrowserProgrammaticScrollUntil = 0;
       window.flutter_inappwebview.callHandler('cfbrowserScroll', {
         y: y,
-        url: String(location.href)
+        url: String(location.href),
+        programmatic: programmatic
       });
     } catch (e) {}
   }

@@ -17,6 +17,7 @@ import '../services/browser/browser_predictive_back.dart';
 import '../services/browser/browser_search_engine.dart';
 import '../services/browser/browser_url.dart';
 import '../services/browser/browser_webview_tuning.dart';
+import '../services/browser/scroll_restore_gate.dart';
 import '../services/network/doh/network_settings_service.dart';
 import '../services/navigation/app_route_observer.dart';
 import '../utils/frame_jank_monitor.dart';
@@ -155,6 +156,9 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
 
   /// 当前文档是否已经上报过滚动；恢复位置时用它判断「用户已经自己滚过」。
   bool _scrollReportedSinceLoad = false;
+
+  /// 阅读位置恢复期间区分「程序化滚动 / 用户滚动」（审计 🟡2）。
+  final _scrollRestoreGate = ScrollRestoreGate();
 
   /// 切回标签时要恢复的滚动位置，以及它所属的文档 URL。
   /// 只尝试一次，加载完成即清空。
@@ -304,6 +308,9 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   void didPopNext() {
     _isCurrentRoute = true;
     _syncSessionReconcileTimer(_currentUrl);
+    // 被盖住期间 _t 可能已经过期：回来时立即补一次会话对账，不用等
+    // 60s 定时器才收敛（🔵3）。
+    _reconcileSessionToken('in_app_browser_resume');
     if (mounted) setState(() {});
   }
 
@@ -424,30 +431,55 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   ///
   /// 只滚一次往往不够：图片、字体晚到会把文档撑高，第一次 scrollTo 被
   /// 截断。700ms 后补一次，但用户已经自己滚动过就不再抢。
+  ///
+  /// 「用户自己滚过」的判定必须排除我们自己触发的滚动：页面脚本会把
+  /// `scrollTo` 的 scroll 事件也回传，500ms 节流后正好落在 700ms 判定之前。
+  /// 恢复期间用 [ScrollRestoreGate] + 页面的一次性 `programmatic` 标记区分
+  /// （审计 🟡2）。
   Future<void> _restoreScrollPosition(
     InAppWebViewController controller,
-    double target,
-  ) async {
+    double target, {
+    required int navigationRevision,
+  }) async {
     final y = target.round();
     if (y <= 0) return;
 
+    _scrollRestoreGate.begin(y.toDouble());
     Future<void> scrollOnce() async {
       try {
-        await controller.evaluateJavascript(source: 'window.scrollTo(0, $y)');
+        // 优先走页面脚本里的恢复入口：它会给下一次滚动上报打上
+        // `programmatic` 标记；脚本还没注入的老文档回落到原生 scrollTo。
+        await controller.evaluateJavascript(
+          source: '''
+(function () {
+  var y = $y;
+  if (typeof window.__cfbrowserRestoreScroll === 'function') {
+    window.__cfbrowserRestoreScroll(y);
+  } else {
+    window.scrollTo(0, y);
+  }
+})();
+''',
+        );
       } catch (e) {
         debugPrint('[WebViewPage] 恢复滚动位置失败: $e');
       }
     }
 
-    await scrollOnce();
-    await Future<void>.delayed(const Duration(milliseconds: 700));
-    if (!mounted ||
-        _controller != controller ||
-        _scrollReportedSinceLoad ||
-        webViewRenderGone) {
-      return;
+    try {
+      await scrollOnce();
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      if (!mounted ||
+          _controller != controller ||
+          navigationRevision != _navigationRevision ||
+          _scrollReportedSinceLoad ||
+          webViewRenderGone) {
+        return;
+      }
+      await scrollOnce();
+    } finally {
+      _scrollRestoreGate.end();
     }
-    await scrollOnce();
   }
 
   /// 同一个文档：忽略 `#fragment` 的差异。
@@ -504,12 +536,78 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   ///
   /// 启动失败不再悄悄直连：记一条日志，[_buildErrorPage] 会读取
   /// [NetworkSettingsService.lastStartFailed] 把失败原因和入口显示出来
-  /// （审计 Y3）。
+  /// （审计 Y3）。「按设计不需要跑」是正常路径，不当作失败（🟡4）。
   Future<void> _ensureGatewayStarted(String url) async {
-    final ready = await NetworkSettingsService.instance.leaveStandby();
-    if (!ready) {
+    final result = await NetworkSettingsService.instance.leaveStandby();
+    if (result == GatewayStandbyResult.failed) {
       debugPrint('[WebViewPage] 本地加速网关启动失败，页面将直连: $url');
     }
+  }
+
+  /// 已经提示过「网页权限被拒绝」的 origin，避免页面反复请求时刷屏。
+  final Set<String> _deniedPermissionOrigins = <String>{};
+
+  static String _originHost(String origin) {
+    final host = Uri.tryParse(origin)?.host;
+    return host == null || host.isEmpty ? origin : host;
+  }
+
+  static String _permissionResourceLabel(PermissionResourceType resource) {
+    return switch (resource.toString()) {
+      'MICROPHONE' => '麦克风',
+      'CAMERA' => '摄像头',
+      'CAMERA_AND_MICROPHONE' => '摄像头和麦克风',
+      'GEOLOCATION' => '定位',
+      'MIDI_SYSEX' => 'MIDI 设备',
+      _ => '',
+    };
+  }
+
+  void _notifyPermissionDenied({
+    required String key,
+    required String message,
+  }) {
+    if (!_deniedPermissionOrigins.add(key)) return;
+    if (!mounted) return;
+    ToastService.showInfo(message);
+  }
+
+  /// 网页请求摄像头/麦克风等受限资源（🟡5）。
+  ///
+  /// 未接这个回调时插件默认 deny，页面只得到「设备不可用/无权限」，用户
+  /// 完全没有解释。当前版本先做「明确回绝 + 告诉用户原因」：完整授权链还
+  /// 需要 Android 运行时权限（CAMERA/RECORD_AUDIO）配合原生申请，Wave A
+  /// 不贸然放开（详见审计 🟡5 的取舍）。
+  Future<PermissionResponse?> _handlePermissionRequest(
+    InAppWebViewController controller,
+    PermissionRequest request,
+  ) async {
+    final origin = request.origin.toString();
+    final host = _originHost(origin);
+    final resources = request.resources
+        .map(_permissionResourceLabel)
+        .where((label) => label.isNotEmpty)
+        .toSet()
+        .join('、');
+    _notifyPermissionDenied(
+      key: 'media:$origin',
+      message:
+          '网页 $host 请求使用${resources.isEmpty ? '受限设备' : resources}：'
+          '当前版本不支持在网页内授权，已拒绝。',
+    );
+    return PermissionResponse(
+      resources: request.resources,
+      action: PermissionResponseAction.DENY,
+    );
+  }
+
+  /// 定位权限：一律拒绝，并提示一次原因（🟡5）。
+  void _onGeolocationPermissionRequest(String origin) {
+    final host = _originHost(origin);
+    _notifyPermissionDenied(
+      key: 'geo:$origin',
+      message: '网页 $host 请求获取定位：当前版本不支持在网页内授权，已拒绝。',
+    );
   }
 
   /// 站内 URL 首次出现时启动 WebViewUse（无痕标签永远不启动）。
@@ -884,6 +982,17 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               ),
                           onRenderProcessGone: (_, detail) =>
                               handleWebViewRenderGone('in_app_browser', detail),
+                          // 网页权限请求（摄像头/麦克风）：以前没接线，插件默认
+                          // 直接 deny，页面只看到「设备不可用」（🟡5）。
+                          onPermissionRequest: _handlePermissionRequest,
+                          onGeolocationPermissionsShowPrompt: (_, origin) {
+                            _onGeolocationPermissionRequest(origin);
+                            return GeolocationPermissionShowPromptResponse(
+                              origin: origin,
+                              allow: false,
+                              retain: false,
+                            );
+                          },
                           onWebViewCreated: (controller) async {
                             _controller = controller;
                             // 老 WKWebView 的 JS 运行时错误回传到 LogWriter。
@@ -917,6 +1026,16 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                                 // 后的位置恢复判定。
                                 if (!_isCurrentRoute) return null;
                                 _scrollY = y;
+                                // 程序化恢复（阅读位置）触发的滚动只更新位置，
+                                // 不算「用户已经自己滚过」，否则 700ms 补滚会被
+                                // 我们自己的上报挡掉（审计 🟡2）。
+                                if (_scrollRestoreGate.isProgrammaticReport(
+                                  y,
+                                  pageMarkedProgrammatic:
+                                      data['programmatic'] == true,
+                                )) {
+                                  return null;
+                                }
                                 _scrollReportedSinceLoad = true;
                                 return null;
                               },
@@ -1052,6 +1171,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                                 _restoreScrollPosition(
                                   controller,
                                   restoreTarget,
+                                  navigationRevision: revision,
                                 ),
                               );
                             }
