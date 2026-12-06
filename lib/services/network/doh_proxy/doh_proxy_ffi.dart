@@ -917,8 +917,10 @@ class DohProxyFfi {
       // cfbrowser：MITM/ECH 范围改为「显式下发」，不再依赖平台上默认值。
       // 上游只在 Linux/Windows 下发（那两个平台的 WPE/WebView2 只能逐主机放行叶子），
       // 移动端留空 = 除 CF 验证域名外全部 MITM。浏览器不需要解密全部站点，
-      // 因此这里统一走 ProxyLeafTrust.mitmHosts（默认仍只有 linux.do），
-      // 范围外的域名一律 CONNECT 隧道直通、端到端校验。
+      // 因此启动服务统一由 DohProxyService 在主 isolate 算好
+      // `ProxyLeafTrust.mitmHosts`（见 buildFfiStartMessage）后传进来；下面这个
+      // 回落只对「主 isolate 直接调用本方法」有意义——FFI isolate 里的
+      // BrowserScopeService 是未初始化的新单例，回落会拿到默认范围（🔴1）。
       if (mitmHosts.isNotEmpty)
         'mitm_hosts': mitmHosts
       else

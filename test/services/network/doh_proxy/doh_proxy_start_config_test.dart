@@ -10,11 +10,14 @@ DohProxyStartConfig _config({
   String? caCertPem,
   String? caKeyPem,
   List<String> extraCoveredHosts = const ['linux.do', 'ldstatic.com'],
+  List<String> mitmHosts = const ['linux.do', 'ldstatic.com'],
   List<String> preconnectHosts = const ['linux.do'],
   bool shareMeasurements = false,
   String? webviewUserAgent,
   String? fingerprintCachePath,
   List<String> customNodes = const [],
+  bool browserTls = false,
+  String selectMode = 'off',
 }) {
   return DohProxyStartConfig.of(
     preferredPort: preferredPort,
@@ -31,12 +34,13 @@ DohProxyStartConfig _config({
     caKeyPem: caKeyPem,
     mitmConnect: true,
     h2Mitm: false,
-    browserTls: false,
+    browserTls: browserTls,
     dohRoutesUrl: null,
-    selectMode: 'off',
+    selectMode: selectMode,
     customNodes: customNodes,
     shareMeasurements: shareMeasurements,
     extraCoveredHosts: extraCoveredHosts,
+    mitmHosts: mitmHosts,
     preconnectHosts: preconnectHosts,
     fingerprintCachePath: fingerprintCachePath,
     webviewUserAgent: webviewUserAgent,
@@ -55,6 +59,19 @@ void main() {
         extraCoveredHosts: const ['linux.do', 'ldstatic.com', 'example.com'],
       );
       expect(base == changed, isFalse);
+    });
+
+    test('只有 MITM/ECH 范围（mitmHosts）变化 → 需要重启（🔴1）', () {
+      final base = _config();
+      final changed = _config(
+        mitmHosts: const ['linux.do', 'ldstatic.com', 'example.com'],
+      );
+      expect(base == changed, isFalse);
+      // 顺序变化不算变化：范围本身没有语义顺序
+      expect(
+        _config(mitmHosts: const ['a.com', 'b.com']),
+        _config(mitmHosts: const ['b.com', 'a.com']),
+      );
     });
 
     test('extraCoveredHosts 顺序不同不算变化', () {
@@ -92,6 +109,45 @@ void main() {
       expect(base == _config(customNodes: const ['1.1.1.1']), isFalse);
       expect(base == _config(dohServer: 'https://other.example/q'), isFalse);
       expect(base == _config(serverIp: '172.64.1.1'), isFalse);
+    });
+  });
+
+  group('进程模式快照（🟡7：不支持的参数不参与重启判定）', () {
+    test('范围 / CA / 指纹 / UA / 优选变化不触发进程模式重启', () {
+      final base = _config();
+      final changed = _config(
+        extraCoveredHosts: const ['linux.do', 'ldstatic.com', 'example.com'],
+        mitmHosts: const ['example.com'],
+        preconnectHosts: const ['example.com'],
+        caCertPem: 'CERT',
+        caKeyPem: 'KEY',
+        browserTls: true,
+        shareMeasurements: true,
+        customNodes: const ['1.1.1.1'],
+        selectMode: 'local_atlas',
+        fingerprintCachePath: '/tmp/fp.json',
+        webviewUserAgent: 'UA-2',
+      );
+      expect(changed.forProcessMode(), base.forProcessMode());
+    });
+
+    test('命令行真正下发的参数变化仍触发进程模式重启', () {
+      final base = _config();
+      expect(
+        _config(serverIp: '172.64.1.1').forProcessMode() ==
+            base.forProcessMode(),
+        isFalse,
+      );
+      expect(
+        _config(dohServer: 'https://other.example/q').forProcessMode() ==
+            base.forProcessMode(),
+        isFalse,
+      );
+      expect(
+        _config(preferredPort: 12345).forProcessMode() ==
+            base.forProcessMode(),
+        isFalse,
+      );
     });
   });
 }

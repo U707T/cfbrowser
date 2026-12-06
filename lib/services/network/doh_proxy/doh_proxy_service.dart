@@ -5,11 +5,13 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' show sha256;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 
 import '../../network_logger.dart';
 import '../../../l10n/s.dart';
 import 'doh_proxy_ffi.dart';
+import 'proxy_leaf_trust.dart';
 
 /// DOH (DNS over HTTPS) 代理服务
 /// 使用 Rust 实现的本地代理，通过 DOH 解析 DNS 并支持 ECH
@@ -37,6 +39,12 @@ class DohProxyService {
   DohProxyStartConfig? _currentStartConfig;
   String? _lastError;
   bool _processAuthRejected = false;
+
+  /// 当前网关是否回退到 `doh_proxy_bin` 进程模式（桌面预览，🟡7）。
+  ///
+  /// 进程模式的命令行只是 FFI 配置的子集，加速范围/CA/指纹/UA 等参数不会
+  /// 下发；UI 据此标注「不支持」，快照比较也据此排除这些字段。
+  bool _processModeRunning = false;
   // 进程模式下 stdout 打出的 DOH_ACCEL_UPDATE 行，等 App 取走
   DohAccelUpdate? _processAccelUpdate;
   // ignore: unused_field
@@ -44,8 +52,20 @@ class DohProxyService {
   SendPort? _ffiSendPort;
   Future<void> _ffiQueue = Future.value();
 
+  /// isolate 正在创建时的单飞 Future：checkAlive（绕队列）与队列内首次启动
+  /// 可能并发调用 [_ensureFfiIsolate]，必须共享同一次 spawn（🟡6）。
+  Future<SendPort>? _ffiSpawnFuture;
+
+  /// FFI 往返超时：native 调用卡住/isolate 意外退出时，不能让 `await
+  /// response.first` 永久挂起，进而把全局串行队列、`leaveStandby()` 和页面
+  /// 加载全部拖死（🟡6）。start/stop 的 Rust 内部重试最多约 1.3s，10s 足够。
+  static const Duration _ffiReplyTimeout = Duration(seconds: 10);
+
   /// 代理是否正在运行
   bool get isRunning => _isRunning;
+
+  /// 是否以进程模式（`doh_proxy_bin`）运行：FFI 原生库不可用时的桌面回退。
+  bool get isProcessMode => _processModeRunning;
 
   /// 代理端口
   int? get port => _port;
@@ -92,6 +112,10 @@ class DohProxyService {
     String? reportUrl,
     String? reportBearer,
     List<String> extraCoveredHosts = const [],
+    /// MITM/ECH 范围（显式下发）。以前不传，`DohProxyFfi.start()` 会回落到
+    /// `ProxyLeafTrust.mitmHosts`，而那段代码跑在独立 isolate 里 —— 那里的
+    /// `BrowserScopeService` 是未初始化的新单例，永远只有默认范围（🔴1）。
+    List<String> mitmHosts = const [],
     String? appVersion,
     String? networkSig,
     List<String> preconnectHosts = const [],
@@ -136,12 +160,19 @@ class DohProxyService {
       customNodes: customNodes,
       shareMeasurements: shareMeasurements,
       extraCoveredHosts: extraCoveredHosts,
+      mitmHosts: mitmHosts,
       preconnectHosts: preconnectHosts,
       fingerprintCachePath: fingerprintCachePath,
       webviewUserAgent: webviewUserAgent,
     );
     if (_isRunning) {
-      if (_currentStartConfig == desiredConfig) {
+      // 进程模式下快照只保留命令行真正生效的字段（forProcessMode），
+      // 这里用同一套归一化再比较，否则范围/CA 等字段永远「不相等」，
+      // 每次应用设置都会无意义地重启进程（🟡7）。
+      final effectiveConfig = _processModeRunning
+          ? desiredConfig.forProcessMode()
+          : desiredConfig;
+      if (_currentStartConfig == effectiveConfig) {
         NetworkLogger.log('[DOH] 代理已在运行，端口: $_port');
         return true;
       }
@@ -188,6 +219,7 @@ class DohProxyService {
         reportUrl: reportUrl,
         reportBearer: reportBearer,
         extraCoveredHosts: extraCoveredHosts,
+        mitmHosts: mitmHosts,
         appVersion: appVersion,
         networkSig: networkSig,
         preconnectHosts: preconnectHosts,
@@ -255,7 +287,11 @@ class DohProxyService {
       );
     }
     // 启动成功才记录快照；失败时保持 null，下次调用会重新尝试启动。
-    if (started) _currentStartConfig = desiredConfig;
+    // FFI/进程模式各自记录自己真正生效的参数：进程模式不支持范围/CA/指纹/
+    // UA 等字段，记录完整快照会让这些设置每次变化都触发无意义重启（🟡7）。
+    if (started && _currentStartConfig == null) {
+      _currentStartConfig = desiredConfig;
+    }
     return started;
   }
 
@@ -294,6 +330,7 @@ class DohProxyService {
     String? reportUrl,
     String? reportBearer,
     List<String> extraCoveredHosts = const [],
+    List<String> mitmHosts = const [],
     String? appVersion,
     String? networkSig,
     List<String> preconnectHosts = const [],
@@ -346,6 +383,7 @@ class DohProxyService {
           reportUrl: reportUrl,
           reportBearer: reportBearer,
           extraCoveredHosts: extraCoveredHosts,
+          mitmHosts: mitmHosts,
           appVersion: appVersion,
           networkSig: networkSig,
           preconnectHosts: preconnectHosts,
@@ -502,8 +540,11 @@ class DohProxyService {
         if (match != null && !completed) {
           _port = int.tryParse(match.group(1) ?? '');
           _isRunning = true;
-          _currentStartConfig = startConfig;
-          NetworkLogger.log('[DOH] 代理已启动，端口: $_port');
+          _processModeRunning = true;
+          // 进程模式只记录命令行真正下发的参数（见 forProcessMode），
+          // 范围/CA/指纹/UA 等不参与重启判定（🟡7）。
+          _currentStartConfig = startConfig.forProcessMode();
+          NetworkLogger.log('[DOH] 代理已启动，端口: $_port（进程模式）');
           completed = true;
           completer.complete(true);
         }
@@ -598,6 +639,7 @@ class DohProxyService {
     _process = null;
     _port = null;
     _isRunning = false;
+    _processModeRunning = false;
     _currentStartConfig = null;
     // 注意：不清除 _lastError，保留用于 UI 展示
   }
@@ -789,8 +831,7 @@ class DohProxyService {
       final sendPort = await _ensureFfiIsolate();
       final response = ReceivePort();
       sendPort.send({'cmd': 'generate_ca', 'replyTo': response.sendPort});
-      final result = await response.first;
-      response.close();
+      final result = await _awaitFfiReply(response);
       if (result is Map && result['ok'] == true) {
         return (
           certPem: result['certPem'] as String,
@@ -867,8 +908,7 @@ class DohProxyService {
         'cmd': 'take_auth_rejected',
         'replyTo': response.sendPort,
       });
-      final result = await response.first;
-      response.close();
+      final result = await _awaitFfiReply(response);
       return result is Map && result['rejected'] == true;
     });
   }
@@ -887,8 +927,7 @@ class DohProxyService {
         'cmd': 'take_accel_update',
         'replyTo': response.sendPort,
       });
-      final result = await response.first;
-      response.close();
+      final result = await _awaitFfiReply(response);
       if (result is! Map || result['ok'] != true) return null;
       final data = result['data'];
       if (data is! Map) return null;
@@ -916,8 +955,7 @@ class DohProxyService {
         'sig': sig,
         'replyTo': response.sendPort,
       });
-      await response.first;
-      response.close();
+      await _awaitFfiReply(response);
     });
   }
 
@@ -931,8 +969,7 @@ class DohProxyService {
         'cmd': 'select_status',
         'replyTo': response.sendPort,
       });
-      final result = await response.first;
-      response.close();
+      final result = await _awaitFfiReply(response);
       if (result is! Map || result['ok'] != true) return null;
       final data = result['data'];
       if (data is! Map) return null;
@@ -950,8 +987,7 @@ class DohProxyService {
         'cmd': 'select_rerace',
         'replyTo': response.sendPort,
       });
-      final result = await response.first;
-      response.close();
+      final result = await _awaitFfiReply(response);
       return result is Map && result['ok'] == true && result['started'] == true;
     });
   }
@@ -969,8 +1005,7 @@ class DohProxyService {
         'bearer': bearer,
         'replyTo': response.sendPort,
       });
-      final result = await response.first;
-      response.close();
+      final result = await _awaitFfiReply(response);
       return result is Map && result['ok'] == true && result['applied'] == true;
     });
   }
@@ -997,8 +1032,7 @@ class DohProxyService {
         'body': body,
         'replyTo': response.sendPort,
       });
-      final result = await response.first;
-      response.close();
+      final result = await _awaitFfiReply(response);
       if (result is! Map || result['ok'] != true) return null;
       final status = result['status'];
       if (status is! int) return null;
@@ -1131,6 +1165,19 @@ class DohProxyService {
     return completer.future;
   }
 
+  /// 等待 FFI 回包，并保证无论成功、超时还是异常都释放 [ReceivePort]（🟡6）。
+  ///
+  /// 20 多个 `_callFfi*` 都走这里：漏回包时 `response.first` 会一直等，由
+  /// [_ffiReplyTimeout] 兜底抛错；如果只在成功路径 `close()`，每次超时都会
+  /// 留下一个永不关闭的 ReceivePort。
+  Future<Object?> _awaitFfiReply(ReceivePort response) async {
+    try {
+      return await response.first.timeout(_ffiReplyTimeout);
+    } finally {
+      response.close();
+    }
+  }
+
   Future<int> _callFfiStart({
     required int port,
     required bool enableDoh,
@@ -1165,6 +1212,7 @@ class DohProxyService {
     String? reportUrl,
     String? reportBearer,
     List<String> extraCoveredHosts = const [],
+    List<String> mitmHosts = const [],
     String? appVersion,
     String? networkSig,
     List<String> preconnectHosts = const [],
@@ -1174,52 +1222,52 @@ class DohProxyService {
   }) async {
     final sendPort = await _ensureFfiIsolate();
     final response = ReceivePort();
-    sendPort.send({
-      'cmd': 'start',
-      'port': port,
-      'enableDoh': enableDoh,
-      'gatewayMode': gatewayMode,
-      'h2Mitm': h2Mitm,
-      'preferIpv6': preferIpv6,
-      'dohServer': dohServer,
-      'dohServerEch': dohServerEch,
-      'dohBootstrapIps': dohBootstrapIps,
-      'dohEchBootstrapIps': dohEchBootstrapIps,
-      'dohAuthToken': dohAuthToken,
-      'dohEchAuthToken': dohEchAuthToken,
-      'serverIp': serverIp,
-      'upstreamProtocol': upstreamProtocol,
-      'upstreamHost': upstreamHost,
-      'upstreamPort': upstreamPort,
-      'upstreamUsername': upstreamUsername,
-      'upstreamPassword': upstreamPassword,
-      'upstreamCipher': upstreamCipher,
-      'caCertPem': caCertPem,
-      'caKeyPem': caKeyPem,
-      'mitmConnect': mitmConnect,
-      'dohRoutesUrl': dohRoutesUrl,
-      'dohRouteTableJson': dohRouteTableJson,
-      'dohNodeListJson': dohNodeListJson,
-      'selectMode': selectMode,
-      'selectStateJson': selectStateJson,
-      'customNodes': customNodes,
-      'shareMeasurements': shareMeasurements,
-      'atlasRoutesUrl': atlasRoutesUrl,
-      'publicDoh': publicDoh,
-      'reportUrl': reportUrl,
-      'reportBearer': reportBearer,
-      'extraCoveredHosts': extraCoveredHosts,
-      'appVersion': appVersion,
-      'networkSig': networkSig,
-      'preconnectHosts': preconnectHosts,
-      'browserTls': browserTls,
-      'fingerprintCachePath': fingerprintCachePath,
-      'webviewUserAgent': webviewUserAgent,
-      'preferredPort': port,
-      'replyTo': response.sendPort,
-    });
-    final result = await response.first;
-    response.close();
+    sendPort.send(
+      buildFfiStartMessage(
+        port: port,
+        enableDoh: enableDoh,
+        gatewayMode: gatewayMode,
+        preferIpv6: preferIpv6,
+        dohServer: dohServer,
+        dohServerEch: dohServerEch,
+        dohBootstrapIps: dohBootstrapIps,
+        dohEchBootstrapIps: dohEchBootstrapIps,
+        dohAuthToken: dohAuthToken,
+        dohEchAuthToken: dohEchAuthToken,
+        serverIp: serverIp,
+        upstreamProtocol: upstreamProtocol,
+        upstreamHost: upstreamHost,
+        upstreamPort: upstreamPort,
+        upstreamUsername: upstreamUsername,
+        upstreamPassword: upstreamPassword,
+        upstreamCipher: upstreamCipher,
+        caCertPem: caCertPem,
+        caKeyPem: caKeyPem,
+        mitmConnect: mitmConnect,
+        h2Mitm: h2Mitm,
+        mitmHosts: mitmHosts,
+        dohRoutesUrl: dohRoutesUrl,
+        dohRouteTableJson: dohRouteTableJson,
+        dohNodeListJson: dohNodeListJson,
+        selectMode: selectMode,
+        selectStateJson: selectStateJson,
+        customNodes: customNodes,
+        shareMeasurements: shareMeasurements,
+        atlasRoutesUrl: atlasRoutesUrl,
+        publicDoh: publicDoh,
+        reportUrl: reportUrl,
+        reportBearer: reportBearer,
+        extraCoveredHosts: extraCoveredHosts,
+        appVersion: appVersion,
+        networkSig: networkSig,
+        preconnectHosts: preconnectHosts,
+        browserTls: browserTls,
+        fingerprintCachePath: fingerprintCachePath,
+        webviewUserAgent: webviewUserAgent,
+        replyTo: response.sendPort,
+      ),
+    );
+    final result = await _awaitFfiReply(response);
     if (result is Map && result['ok'] == true) {
       return (result['port'] as int?) ?? -1;
     }
@@ -1233,8 +1281,7 @@ class DohProxyService {
     final sendPort = await _ensureFfiIsolate();
     final response = ReceivePort();
     sendPort.send({'cmd': 'stop', 'replyTo': response.sendPort});
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     if (result is Map && result['ok'] != true) {
       if (result['error'] != null) {
         NetworkLogger.log('[DOH] FFI 停止失败: ${result['error']}');
@@ -1248,8 +1295,7 @@ class DohProxyService {
     final sendPort = await _ensureFfiIsolate();
     final response = ReceivePort();
     sendPort.send({'cmd': 'status', 'replyTo': response.sendPort});
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     if (result is Map<String, dynamic>) return result;
     return {'ok': false};
   }
@@ -1266,8 +1312,7 @@ class DohProxyService {
       'dohServer': dohServer,
       'replyTo': response.sendPort,
     });
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     if (result is Map && result['ok'] == true && result['data'] is Uint8List) {
       return result['data'] as Uint8List;
     }
@@ -1288,8 +1333,7 @@ class DohProxyService {
       'preferIpv6': preferIpv6,
       'replyTo': response.sendPort,
     });
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     if (result is Map && result['ok'] == true && result['data'] is List) {
       return (result['data'] as List)
           .map((value) => value.toString())
@@ -1317,8 +1361,7 @@ class DohProxyService {
       'forceRefresh': forceRefresh,
       'replyTo': response.sendPort,
     });
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     if (result is Map && result['ok'] == true && result['data'] is Map) {
       final data = (result['data'] as Map).cast<String, dynamic>();
       final ips = ((data['ips'] as List?) ?? const [])
@@ -1341,8 +1384,7 @@ class DohProxyService {
     final sendPort = await _ensureFfiIsolate();
     final response = ReceivePort();
     sendPort.send({'cmd': 'clear_dns_cache', 'replyTo': response.sendPort});
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     return result is Map && result['ok'] == true;
   }
 
@@ -1350,8 +1392,7 @@ class DohProxyService {
     final sendPort = await _ensureFfiIsolate();
     final response = ReceivePort();
     sendPort.send({'cmd': 'dns_cache_stats', 'replyTo': response.sendPort});
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     if (result is Map && result['ok'] == true && result['data'] is Map) {
       return DohDnsCacheStats.fromJson(
         (result['data'] as Map).cast<String, dynamic>(),
@@ -1364,8 +1405,7 @@ class DohProxyService {
     final sendPort = await _ensureFfiIsolate();
     final response = ReceivePort();
     sendPort.send({'cmd': 'dns_cache_records', 'replyTo': response.sendPort});
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     if (result is Map && result['ok'] == true && result['records'] is List) {
       return (result['records'] as List)
           .whereType<Map>()
@@ -1397,8 +1437,7 @@ class DohProxyService {
       'ip': ip,
       'replyTo': response.sendPort,
     });
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     return result is Map && result['ok'] == true;
   }
 
@@ -1420,8 +1459,7 @@ class DohProxyService {
       'ip': ip,
       'replyTo': response.sendPort,
     });
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     return result is Map && result['ok'] == true;
   }
 
@@ -1441,8 +1479,7 @@ class DohProxyService {
       'preferIpv6': preferIpv6,
       'replyTo': response.sendPort,
     });
-    final result = await response.first;
-    response.close();
+    final result = await _awaitFfiReply(response);
     return result is Map && result['ok'] == true;
   }
 
@@ -1488,13 +1525,62 @@ class DohProxyService {
   String _buildAuthSignature(String? dohAuthToken, String? dohEchAuthToken) =>
       '${dohAuthToken ?? ''}|${dohEchAuthToken ?? ''}';
 
-  Future<SendPort> _ensureFfiIsolate() async {
-    if (_ffiSendPort != null) return _ffiSendPort!;
+  /// 拿到 FFI isolate 的 sendPort，必要时创建；并发调用共享同一次 spawn。
+  Future<SendPort> _ensureFfiIsolate() {
+    final existing = _ffiSendPort;
+    if (existing != null) return Future<SendPort>.value(existing);
+    // checkAlive 不进队列，会和队列里的首次启动并发调用这里；不单飞就会
+    // 各自 spawn 一次，后赋值者覆盖 sendPort，另一个 isolate 成孤儿（🟡6）。
+    return _ffiSpawnFuture ??= _spawnFfiIsolate();
+  }
+
+  Future<SendPort> _spawnFfiIsolate() async {
     final readyPort = ReceivePort();
-    _ffiIsolate = await Isolate.spawn(_ffiIsolateEntry, readyPort.sendPort);
-    _ffiSendPort = await readyPort.first as SendPort;
-    readyPort.close();
-    return _ffiSendPort!;
+    final exitPort = ReceivePort();
+    var handled = false;
+    var exitClosed = false;
+    void closeExitPort() {
+      if (exitClosed) return;
+      exitClosed = true;
+      exitPort.close();
+    }
+
+    // isolate 退出/未捕获异常时清掉缓存的 sendPort：否则后续消息全部发给
+    // 死端口，只能靠超时兜底，而且永远恢复不了（🟡6）。
+    void handleGone(Object? _) {
+      if (handled) return;
+      handled = true;
+      _ffiSendPort = null;
+      _ffiIsolate = null;
+      closeExitPort();
+    }
+
+    exitPort.listen(handleGone);
+    try {
+      _ffiIsolate = await Isolate.spawn(
+        _ffiIsolateEntry,
+        readyPort.sendPort,
+        onExit: exitPort.sendPort,
+        onError: exitPort.sendPort,
+        errorsAreFatal: true,
+      );
+      final sendPort = await readyPort.first.timeout(_ffiReplyTimeout);
+      _ffiSendPort = sendPort as SendPort;
+      return _ffiSendPort!;
+    } catch (_) {
+      // 握手失败/超时：杀掉半初始化的 isolate，避免留下一个没人管的孤儿
+      // （它的 sendPort 我们永远拿不到，只会白占线程/端口，🟡6）。
+      _ffiIsolate?.kill(priority: Isolate.immediate);
+      rethrow;
+    } finally {
+      readyPort.close();
+      // 握手失败时不要把死 isolate 句柄/端口留在字段里
+      if (_ffiSendPort == null) {
+        _ffiIsolate = null;
+        closeExitPort();
+      }
+      _ffiSpawnFuture = null;
+    }
   }
 }
 
@@ -1515,6 +1601,109 @@ List<Map<String, Object>> _publicDohList(Object? value) {
       })
       .where((item) => (item['url'] as String).isNotEmpty)
       .toList();
+}
+
+/// 构造发给 FFI isolate 的 `start` 消息。
+///
+/// 抽成顶层函数便于单测断言启动参数（尤其 [mitmHosts]）确实被下发：
+/// isolate 内部逻辑无法在单测里直接执行（🔴1 回归保护）。
+@visibleForTesting
+Map<String, Object?> buildFfiStartMessage({
+  required int port,
+  required bool enableDoh,
+  required bool gatewayMode,
+  required bool preferIpv6,
+  required String? dohServer,
+  required String? dohServerEch,
+  List<String> dohBootstrapIps = const [],
+  List<String> dohEchBootstrapIps = const [],
+  String? dohAuthToken,
+  String? dohEchAuthToken,
+  required String? serverIp,
+  required String? upstreamProtocol,
+  required String? upstreamHost,
+  required int? upstreamPort,
+  required String? upstreamUsername,
+  required String? upstreamPassword,
+  required String? upstreamCipher,
+  String? caCertPem,
+  String? caKeyPem,
+  bool mitmConnect = true,
+  bool h2Mitm = false,
+  List<String> mitmHosts = const [],
+  String? dohRoutesUrl,
+  String? dohRouteTableJson,
+  String? dohNodeListJson,
+  String selectMode = 'off',
+  String? selectStateJson,
+  List<String> customNodes = const [],
+  bool shareMeasurements = false,
+  String? atlasRoutesUrl,
+  List<Map<String, Object>> publicDoh = const [],
+  String? reportUrl,
+  String? reportBearer,
+  List<String> extraCoveredHosts = const [],
+  String? appVersion,
+  String? networkSig,
+  List<String> preconnectHosts = const [],
+  bool browserTls = false,
+  String? fingerprintCachePath,
+  String? webviewUserAgent,
+  required SendPort replyTo,
+}) {
+  // 兜底：调用方没传范围时在这里（主 isolate）求值。绝不能留给 isolate 里的
+  // `DohProxyFfi.start()` 自己回落 —— 那里的 `BrowserScopeService` 是未初始化的
+  // 新单例，永远只有默认范围，用户配置的范围不会生效（🔴1）。
+  final effectiveMitmHosts = mitmHosts.isNotEmpty
+      ? mitmHosts
+      : ProxyLeafTrust.mitmHosts;
+  return {
+    'cmd': 'start',
+    'port': port,
+    'enableDoh': enableDoh,
+    'gatewayMode': gatewayMode,
+    'h2Mitm': h2Mitm,
+    'preferIpv6': preferIpv6,
+    'dohServer': dohServer,
+    'dohServerEch': dohServerEch,
+    'dohBootstrapIps': dohBootstrapIps,
+    'dohEchBootstrapIps': dohEchBootstrapIps,
+    'dohAuthToken': dohAuthToken,
+    'dohEchAuthToken': dohEchAuthToken,
+    'serverIp': serverIp,
+    'upstreamProtocol': upstreamProtocol,
+    'upstreamHost': upstreamHost,
+    'upstreamPort': upstreamPort,
+    'upstreamUsername': upstreamUsername,
+    'upstreamPassword': upstreamPassword,
+    'upstreamCipher': upstreamCipher,
+    'caCertPem': caCertPem,
+    'caKeyPem': caKeyPem,
+    'mitmConnect': mitmConnect,
+    // MITM/ECH 范围：必须显式下发。isolate 里的 BrowserScopeService 是未初始化
+    // 的新单例，回落到 ProxyLeafTrust.mitmHosts 只会拿到默认范围（🔴1）。
+    'mitmHosts': effectiveMitmHosts,
+    'dohRoutesUrl': dohRoutesUrl,
+    'dohRouteTableJson': dohRouteTableJson,
+    'dohNodeListJson': dohNodeListJson,
+    'selectMode': selectMode,
+    'selectStateJson': selectStateJson,
+    'customNodes': customNodes,
+    'shareMeasurements': shareMeasurements,
+    'atlasRoutesUrl': atlasRoutesUrl,
+    'publicDoh': publicDoh,
+    'reportUrl': reportUrl,
+    'reportBearer': reportBearer,
+    'extraCoveredHosts': extraCoveredHosts,
+    'appVersion': appVersion,
+    'networkSig': networkSig,
+    'preconnectHosts': preconnectHosts,
+    'browserTls': browserTls,
+    'fingerprintCachePath': fingerprintCachePath,
+    'webviewUserAgent': webviewUserAgent,
+    'preferredPort': port,
+    'replyTo': replyTo,
+  };
 }
 
 void _ffiIsolateEntry(SendPort mainSendPort) {
@@ -1570,6 +1759,7 @@ void _ffiIsolateEntry(SendPort mainSendPort) {
           final reportUrl = message['reportUrl'] as String?;
           final reportBearer = message['reportBearer'] as String?;
           final extraCoveredHosts = _stringList(message['extraCoveredHosts']);
+          final mitmHosts = _stringList(message['mitmHosts']);
           final customNodes = _stringList(message['customNodes']);
           final appVersion = message['appVersion'] as String?;
           final networkSig = message['networkSig'] as String?;
@@ -1600,6 +1790,7 @@ void _ffiIsolateEntry(SendPort mainSendPort) {
             caKeyPem: caKeyPem,
             mitmConnect: mitmConnect,
             h2Mitm: h2Mitm,
+            mitmHosts: mitmHosts,
             dohRoutesUrl: dohRoutesUrl,
             dohRouteTableJson: dohRouteTableJson,
             dohNodeListJson: dohNodeListJson,
@@ -1642,6 +1833,7 @@ void _ffiIsolateEntry(SendPort mainSendPort) {
               caKeyPem: caKeyPem,
               mitmConnect: mitmConnect,
               h2Mitm: h2Mitm,
+              mitmHosts: mitmHosts,
               dohRoutesUrl: dohRoutesUrl,
               dohRouteTableJson: dohRouteTableJson,
               dohNodeListJson: dohNodeListJson,
@@ -1931,6 +2123,7 @@ class DohProxyStartConfig {
     required this.customNodes,
     required this.shareMeasurements,
     required this.extraCoveredHosts,
+    required this.mitmHosts,
     required this.preconnectHosts,
     required this.fingerprintCachePath,
     required this.webviewUserAgent,
@@ -1958,6 +2151,7 @@ class DohProxyStartConfig {
     required List<String> customNodes,
     required bool shareMeasurements,
     required List<String> extraCoveredHosts,
+    required List<String> mitmHosts,
     required List<String> preconnectHosts,
     required String? fingerprintCachePath,
     required String? webviewUserAgent,
@@ -1982,6 +2176,7 @@ class DohProxyStartConfig {
       customNodes: customNodes.join('\n'),
       shareMeasurements: shareMeasurements,
       extraCoveredHosts: _sortedJoin(extraCoveredHosts),
+      mitmHosts: _sortedJoin(mitmHosts),
       preconnectHosts: _sortedJoin(preconnectHosts),
       fingerprintCachePath: fingerprintCachePath,
       webviewUserAgent: webviewUserAgent,
@@ -2009,9 +2204,44 @@ class DohProxyStartConfig {
   final String customNodes;
   final bool shareMeasurements;
   final String extraCoveredHosts;
+
+  /// MITM/ECH 范围（排序后拼接，仅用于重启判定；实际值走 [DohProxyService.start]
+  /// 的 mitmHosts 参数显式下发）。
+  final String mitmHosts;
   final String preconnectHosts;
   final String? fingerprintCachePath;
   final String? webviewUserAgent;
+
+  /// 进程模式（`doh_proxy_bin`）真正生效的启动参数子集，用于快照比较。
+  ///
+  /// 进程模式的命令行不支持加速范围/预连接/CA/浏览器指纹/UA/优选等字段，
+  /// 这些设置在进程模式下不会生效；把它们从快照里排除，避免用户每改一次
+  /// 设置就重启一次进程却没有任何效果（🟡7）。
+  DohProxyStartConfig forProcessMode() => DohProxyStartConfig(
+    preferredPort: preferredPort,
+    enableDoh: enableDoh,
+    preferIPv6: preferIPv6,
+    gatewayMode: gatewayMode,
+    dohServer: dohServer,
+    dohServerEch: dohServerEch,
+    dohBootstrapSignature: dohBootstrapSignature,
+    dohAuthSignature: dohAuthSignature,
+    serverIp: serverIp,
+    upstreamSignature: upstreamSignature,
+    caSignature: null,
+    mitmConnect: mitmConnect,
+    h2Mitm: h2Mitm,
+    browserTls: false,
+    dohRoutesUrl: dohRoutesUrl,
+    selectMode: 'off',
+    customNodes: '',
+    shareMeasurements: false,
+    extraCoveredHosts: '',
+    mitmHosts: '',
+    preconnectHosts: '',
+    fingerprintCachePath: null,
+    webviewUserAgent: null,
+  );
 
   /// CA 变更判定用的摘要；不直接比较私钥字符串。
   static String? caSignatureOf(String? caCertPem, String? caKeyPem) {
@@ -2045,6 +2275,7 @@ class DohProxyStartConfig {
         other.customNodes == customNodes &&
         other.shareMeasurements == shareMeasurements &&
         other.extraCoveredHosts == extraCoveredHosts &&
+        other.mitmHosts == mitmHosts &&
         other.preconnectHosts == preconnectHosts &&
         other.fingerprintCachePath == fingerprintCachePath &&
         other.webviewUserAgent == webviewUserAgent;
@@ -2071,6 +2302,7 @@ class DohProxyStartConfig {
     customNodes,
     shareMeasurements,
     extraCoveredHosts,
+    mitmHosts,
     preconnectHosts,
     fingerprintCachePath,
     webviewUserAgent,

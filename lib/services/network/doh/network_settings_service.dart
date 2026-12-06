@@ -57,6 +57,21 @@ enum CfSelectMode {
   }
 }
 
+/// [NetworkSettingsService.leaveStandby] 的三态结果。
+///
+/// 调用方需要区分「按设计不需要本地网关」（DoH 关闭、无上游代理等）与
+/// 「启动失败」：只有后者才应该弹出错误提示（审计 🟡4）。
+enum GatewayStandbyResult {
+  /// 当前配置不需要本地网关运行（用户关了加速、VPN 让路等正常路径）。
+  notRequired,
+
+  /// 网关已启动并在运行。
+  running,
+
+  /// 需要运行但启动失败/超时，详情见 `lastStartFailed` / `proxyService.lastError`。
+  failed,
+}
+
 class NetworkSettings {
   const NetworkSettings({
     required this.dohEnabled,
@@ -367,6 +382,12 @@ class NetworkSettingsService {
   /// 获取代理服务（优先使用 Rust 代理）
   DohProxyService get proxyService => _rustProxyService;
 
+  /// 当前网关是否以桌面进程模式（`doh_proxy_bin`）运行。
+  ///
+  /// 进程模式的命令行只是 FFI 配置的子集：加速范围、设备证书、浏览器指纹、
+  /// UA 等设置不会下发，UI 必须标注「桌面预览不支持」，不能提示已生效（🟡7）。
+  bool get proxyIsProcessMode => _rustProxyService.isProcessMode;
+
   NetworkSettings get current => notifier.value;
 
   /// 当前是否使用 gateway（反向代理）模式
@@ -499,7 +520,7 @@ class NetworkSettingsService {
   /// （默认 linux.do）或进入论坛时再 [leaveStandby]。用户显式改过 DoH
   /// 开关则沿用原行为。
   bool _standby = true;
-  Future<bool>? _standbyExit;
+  Future<GatewayStandbyResult>? _standbyExit;
 
   bool get isStandby => _standby;
 
@@ -1092,6 +1113,9 @@ class NetworkSettingsService {
           _atlasHost,
           cfhubHost,
         ],
+        // MITM/ECH 范围必须显式下发：FFI isolate 里的 BrowserScopeService 是
+        // 未初始化的新单例，回落默认值会让「加速范围」设置不生效（🔴1）。
+        mitmHosts: BrowserScopeService.instance.mitmHosts,
         appVersion: _appVersion,
         networkSig: ConnectivityService().networkSignature.value,
         // 优选出结果后先预建一条到范围域名的上游连接，首个请求不用再等握手。
@@ -1202,16 +1226,20 @@ class NetworkSettingsService {
   /// 访问站内/进入论坛前调用：结束待命并确保本地代理已启动。
   /// 并发调用共享同一个 Future，避免 WebView 先于代理就绪开始加载。
   ///
-  /// 返回网关是否真的可用：false 表示启动失败（[lastStartFailed]），调用方
-  /// 应在网页错误页/首页给出可见提示，而不是只留一条日志（审计 Y3）。
-  Future<bool> leaveStandby() {
+  /// 返回三态：只有 [GatewayStandbyResult.failed] 才是真失败，调用方（首页/
+  /// 论坛入口）只在该状态下弹错误。以前返回 bool，把「按设计不需要跑」和
+  /// 「启动失败」混在一起，DoH 关闭/VPN 让路时每次进论坛都误报红字（🟡4）。
+  Future<GatewayStandbyResult> leaveStandby() {
     final existing = _standbyExit;
     if (existing != null) return existing;
     if (!_standby) {
       // 已经结束过待命：别把「上次启动失败」永久算到后续调用头上，
-      // 但当前确实没在跑时仍如实返回 false。
-      return Future<bool>.value(
-        !_lastStartFailed && _rustProxyService.isRunning,
+      // 但当前确实没在跑时如实给出 failed / notRequired。
+      return Future<GatewayStandbyResult>.value(
+        resolveStandbyResult(
+          running: _rustProxyService.isRunning,
+          startFailed: _lastStartFailed,
+        ),
       );
     }
     _standby = false;
@@ -1220,28 +1248,68 @@ class NetworkSettingsService {
     return future;
   }
 
-  Future<bool> _doLeaveStandby() async {
-    var started = false;
+  /// 结束待命的结果判定：先看有没有真的跑起来，再看是否失败，
+  /// 其余情况就是「按设计不需要本地代理」（DoH 关、无上游代理等）。
+  @visibleForTesting
+  static GatewayStandbyResult resolveStandbyResult({
+    required bool running,
+    required bool startFailed,
+  }) {
+    if (running) return GatewayStandbyResult.running;
+    if (startFailed) return GatewayStandbyResult.failed;
+    return GatewayStandbyResult.notRequired;
+  }
+
+  /// 待命唤醒最长等待时间：FFI 队列漏回包/启动卡死时不能把页面永久挂在
+  /// `await leaveStandby()` 上（🟡6 的调用方兜底）。
+  static const Duration standbyExitTimeout = Duration(seconds: 15);
+
+  Future<GatewayStandbyResult> _doLeaveStandby() async {
+    var result = GatewayStandbyResult.notRequired;
     try {
       // startup: true 跳过 400ms 的 UI 等待，打开站内页/论坛时不用先顿一下。
-      await _applyProxyState(startup: true);
-      started = !_lastStartFailed && _rustProxyService.isRunning;
+      await _applyProxyState(startup: true).timeout(standbyExitTimeout);
+      result = resolveStandbyResult(
+        running: _rustProxyService.isRunning,
+        startFailed: _lastStartFailed,
+      );
+    } on TimeoutException {
+      // 启动超时：标记失败让首页/错误页能显示原因；待命标志放回去，下次再试。
+      _standby = true;
+      _setStartFailed(true);
+      result = GatewayStandbyResult.failed;
+      debugPrint('[DOH] 结束待命启动代理超时（${standbyExitTimeout.inSeconds}s）');
     } catch (e) {
       // 启动失败就把待命标志放回去，下次访问站内时再试，而不是永久放弃。
       _standby = true;
+      result = GatewayStandbyResult.failed;
       debugPrint('[DOH] 结束待命启动代理失败: $e');
     } finally {
       _standbyExit = null;
     }
-    return started;
+    return result;
   }
 
-  Future<void> restartProxy() async {
+  /// 设置页/网络卡主动重启：真的 `stop()` + 重新应用，并返回重启结果。
+  ///
+  /// 以前这里只重放启动参数、不先停；而 `DohProxyService.start()` 在启动参数
+  /// 快照没变时会直接短路返回 true。于是用户在「网关卡在坏状态」时点重启，
+  /// 实际什么都没发生，界面却显示已重启（🟡1）。
+  ///
+  /// 返回 true 表示重启后网关真的在跑；false 表示未启动/启动失败，
+  /// 调用方据此给真实反馈。
+  Future<bool> restartProxy() async {
     // 设置页/网络卡主动重启视为用户要求启用加速，不再保持待命。
     _standby = false;
     _beginApply(enabled: _shouldRunProxyProcess);
+    // 先停掉旧网关：快照相同的 start() 是 no-op，只有 stop 才能清掉
+    // 坏优选 IP / 端口异常 / MITM 证书没跟上等运行态问题。
+    if (_rustProxyService.isRunning) {
+      await _rustProxyService.stop();
+    }
     await _applyProxyState();
     _touch();
+    return !_lastStartFailed && _rustProxyService.isRunning;
   }
 
   /// 检查代理是否仍然存活，若已意外停止则自动重启
