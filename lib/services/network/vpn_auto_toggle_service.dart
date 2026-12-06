@@ -118,8 +118,17 @@ class VpnAutoToggleService {
   /// 压制标记变化通知（UI 据此刷新"VPN 断开后是否启用"的意图显示）
   final suppressionNotifier = ValueNotifier<int>(0);
 
-  /// 防重入标记
+  /// 防重入标记：某一次压制/恢复（或「恢复加速」）正在改设置
   bool _isSuppressing = false;
+
+  /// 最新一次网络状态要求的让路目标：true = 应压制，false = 应恢复，
+  /// null = 没有待处理。网络事件会成串到达（VPN 刚连上就断开），压制/恢复
+  /// 必须串行执行且以最后一次目标为准；以前用 [_isSuppressing] 布尔闸门
+  /// 直接丢弃后到的恢复事件，DoH 会一直停在关闭（审计 🟡3）。
+  bool? _desiredSuppress;
+
+  /// 串行执行压制/恢复的单飞 Future（并发调用共享）。
+  Future<void>? _suppressionDrain;
 
   /// Windows 网卡枚举是异步的。只允许最后一次网络变化的结果生效，避免较慢的
   /// 旧枚举覆盖较新的连接状态。
@@ -225,11 +234,13 @@ class VpnAutoToggleService {
     }
 
     if (!value) {
-      // 关闭功能时，如果有活跃压制则立即恢复
-      await _restore();
+      // 关闭功能时，如果有活跃压制则立即恢复（以最后一次目标为准）
+      _desiredSuppress = false;
+      await _drainSuppression();
     } else if (_shouldSuppress) {
       // 开启功能且当前 VPN 活跃，立即压制
-      await _suppress();
+      _desiredSuppress = true;
+      await _drainSuppression();
     }
   }
 
@@ -292,9 +303,9 @@ class VpnAutoToggleService {
     if (!enabled) return;
 
     if (effectiveShouldSuppress) {
-      _suppress();
+      _requestSuppression(true);
     } else {
-      _restore();
+      _requestSuppression(false);
     }
   }
 
@@ -308,6 +319,13 @@ class VpnAutoToggleService {
       ),
       shouldSuppress: shouldAutoSuppress(_lastConnectivityResults),
     );
+  }
+
+  /// 测试用：直接投递一次网络状态（跳过 Windows 网卡异步枚举），
+  /// 用来复现「压制还没跑完又收到恢复事件」的时序（审计 🟡3）。
+  @visibleForTesting
+  void debugApplyVpnState(bool hasVpn, {required bool shouldSuppress}) {
+    _applyVpnState(hasVpn, shouldSuppress: shouldSuppress);
   }
 
   /// 启动时同步一次 VPN 状态，避免首个请求发出后再切换网络配置。
@@ -335,10 +353,52 @@ class VpnAutoToggleService {
     );
 
     if (!enabled) return;
-    if (_shouldSuppress) {
-      await _suppress();
-    } else {
-      await _restore();
+    _desiredSuppress = _shouldSuppress;
+    await _drainSuppression();
+  }
+
+  /// 记录目标状态并串行执行（不等待）。后到的事件覆盖前一个目标，
+  /// 执行中的那一次做完后循环会接着处理最新目标。
+  void _requestSuppression(bool suppress) {
+    _desiredSuppress = suppress;
+    unawaited(_drainSuppression());
+  }
+
+  /// 串行执行压制/恢复：同一时间只跑一个流程，跑完后再检查是否还有新目标。
+  ///
+  /// 并发调用共享同一个 Future，便于启动期 [syncInitialState] await 到真正
+  /// 结束。任何异常都在这里收住，避免 fire-and-forget 变成未处理异步错误。
+  Future<void> _drainSuppression() {
+    final running = _suppressionDrain;
+    if (running != null) return running;
+    final future = _drainLoop().catchError((Object e, StackTrace st) {
+      debugPrint('[VpnAutoToggle] 压制/恢复流程异常: $e\n$st');
+    });
+    _suppressionDrain = future;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_suppressionDrain, future)) _suppressionDrain = null;
+        // 循环退出到清空单飞标记之间可能又来了新目标：补一次，别丢事件。
+        if (_desiredSuppress != null) unawaited(_drainSuppression());
+      }),
+    );
+    return future;
+  }
+
+  Future<void> _drainLoop() async {
+    while (_desiredSuppress != null) {
+      final suppress = _desiredSuppress!;
+      _desiredSuppress = null;
+      // 别的流程（如「论坛连不上，本次 VPN 期间恢复加速」）正在改设置时
+      // 等它结束，别把这次目标丢了。
+      while (_isSuppressing) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      if (suppress) {
+        await _suppress();
+      } else {
+        await _restore();
+      }
     }
   }
 

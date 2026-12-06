@@ -149,6 +149,45 @@ void main() {
     });
   });
 
+  group('压制 / 恢复串行化（🟡3）', () {
+    Future<void> settle() async {
+      for (var i = 0; i < 8; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+    }
+
+    test('压制还没跑完就收到恢复事件：恢复不会丢，DoH 最终是开的', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final toggle = VpnAutoToggleService.instance..initialize(prefs);
+
+      // 第一个事件开始压制（不 await），第二个事件紧接着要求恢复。
+      // 旧实现里 _restore() 看到 _isSuppressing 就直接 return，恢复永久丢失。
+      toggle.debugApplyVpnState(true, shouldSuppress: true);
+      toggle.debugApplyVpnState(false, shouldSuppress: false);
+      await settle();
+
+      expect(toggle.isDohSuppressed, isFalse);
+      expect(NetworkSettingsService.storedDohEnabled(prefs), isTrue);
+      expect(toggle.vpnActive, isFalse);
+    });
+
+    test('连续快速开关 VPN：以最后一次目标为准', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final toggle = VpnAutoToggleService.instance..initialize(prefs);
+
+      toggle.debugApplyVpnState(true, shouldSuppress: true);
+      toggle.debugApplyVpnState(false, shouldSuppress: false);
+      toggle.debugApplyVpnState(true, shouldSuppress: true);
+      toggle.debugApplyVpnState(false, shouldSuppress: false);
+      await settle();
+
+      expect(toggle.isDohSuppressed, isFalse);
+      expect(NetworkSettingsService.storedDohEnabled(prefs), isTrue);
+    });
+  });
+
   group('ForumUnreachableStreak', () {
     test('不够数不算；够数后按持续时间给出还要等多久；超出窗口重新计', () {
       var now = DateTime(2026, 11, 10, 8);
