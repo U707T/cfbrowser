@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' as io;
 
 import 'package:flutter/material.dart';
@@ -7,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:m3e_ui/m3e_ui.dart';
+import 'package:path/path.dart' as p;
 import 'package:share_plus/share_plus.dart';
 
 import '../constants.dart';
@@ -17,7 +19,9 @@ import '../services/browser/browser_predictive_back.dart';
 import '../services/browser/browser_search_engine.dart';
 import '../services/browser/browser_url.dart';
 import '../services/browser/browser_webview_tuning.dart';
+import '../services/browser/offline_snapshot.dart';
 import '../services/browser/scroll_restore_gate.dart';
+import '../services/browser/site_acceleration_toggle.dart';
 import '../services/network/doh/network_settings_service.dart';
 import '../services/navigation/app_route_observer.dart';
 import '../utils/frame_jank_monitor.dart';
@@ -42,6 +46,7 @@ import 'package:common_ui/common_ui.dart';
 import '../l10n/s.dart';
 import '../utils/dialog_utils.dart';
 import 'bookmark_list_page.dart';
+import 'download_list_page.dart';
 import 'my_browser_page.dart';
 import 'network_settings_page/network_settings_page.dart';
 
@@ -189,6 +194,23 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   /// 只认主框架的失败：图片、统计脚本、广告位这类子资源失败是常态，
   /// 不能因此把整页换成错误页。
   _LoadFailure? _loadFailure;
+
+  /// 网关正在启动/重启的可见进度（B1）。
+  ///
+  /// 网页加载前会 `await leaveStandby()`；FFI 队列或启动慢时以前页面完全
+  /// 没有反馈。这里在顶部显示「正在启动本地加速网关（已 Ns）」，最多等
+  /// `standbyExitTimeout`（15s），随后由错误页给出失败原因（B6）。
+  int _gatewayStartDepth = 0;
+  DateTime? _gatewayStartingAt;
+  Timer? _gatewayElapsedTimer;
+
+  /// A1 一键加速开关：同刻只允许一次重启 + 350ms 去抖。
+  bool _siteAccelBusy = false;
+  DateTime? _lastSiteAccelToggleAt;
+  static const Duration _siteAccelDebounce = Duration(milliseconds: 350);
+
+  /// A3 离线快照：保存中避免重复触发。
+  bool _snapshotSaving = false;
 
   late final BrowserTabsService _tabs;
   late final String _tabId;
@@ -344,6 +366,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   void dispose() {
     FrameJankMonitor.logEvent('WEBVIEW', 'WebViewPage dispose');
     WidgetsBinding.instance.removeObserver(this);
+    _gatewayElapsedTimer?.cancel();
+    _gatewayElapsedTimer = null;
     if (_subscribedRoute != null) {
       appRouteObserver.unsubscribe(this);
       _subscribedRoute = null;
@@ -450,7 +474,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
         // 优先走页面脚本里的恢复入口：它会给下一次滚动上报打上
         // `programmatic` 标记；脚本还没注入的老文档回落到原生 scrollTo。
         await controller.evaluateJavascript(
-          source: '''
+          source:
+              '''
 (function () {
   var y = $y;
   if (typeof window.__cfbrowserRestoreScroll === 'function') {
@@ -532,16 +557,83 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     return BrowserScopeService.instance.covers(host);
   }
 
+  /// 当前页面是否已在加速范围里（A1 菜单文案/开关状态用）。
+  bool get _isCurrentAccelerated => _isAcceleratedUrl(_currentUrl);
+
   /// 加速范围内的页面加载前唤醒本地网关。
   ///
   /// 启动失败不再悄悄直连：记一条日志，[_buildErrorPage] 会读取
   /// [NetworkSettingsService.lastStartFailed] 把失败原因和入口显示出来
   /// （审计 Y3）。「按设计不需要跑」是正常路径，不当作失败（🟡4）。
+  ///
+  /// B1：启动过程给可见进度（顶部横幅 + 已用秒数），不再让页面空白干等。
   Future<void> _ensureGatewayStarted(String url) async {
-    final result = await NetworkSettingsService.instance.leaveStandby();
-    if (result == GatewayStandbyResult.failed) {
-      debugPrint('[WebViewPage] 本地加速网关启动失败，页面将直连: $url');
+    _beginGatewayStarting();
+    try {
+      final result = await NetworkSettingsService.instance.leaveStandby();
+      if (result == GatewayStandbyResult.failed) {
+        debugPrint('[WebViewPage] 本地加速网关启动失败，页面将直连: $url');
+      }
+    } finally {
+      _endGatewayStarting();
     }
+  }
+
+  /// 开始/结束「网关启动中」提示。多个入口（创建 WebView、onLoadStart、
+  /// URL 拦截）可能重叠调用，用计数避免提前收起。
+  void _beginGatewayStarting() {
+    _gatewayStartDepth++;
+    if (_gatewayStartDepth > 1) return;
+    _gatewayStartingAt = DateTime.now();
+    _gatewayElapsedTimer?.cancel();
+    _gatewayElapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+    if (mounted) setState(() {});
+  }
+
+  void _endGatewayStarting() {
+    if (_gatewayStartDepth == 0) return;
+    _gatewayStartDepth--;
+    if (_gatewayStartDepth > 0) return;
+    _gatewayStartingAt = null;
+    _gatewayElapsedTimer?.cancel();
+    _gatewayElapsedTimer = null;
+    if (mounted) setState(() {});
+  }
+
+  Widget _buildGatewayStartingBanner(ThemeData theme) {
+    final startedAt = _gatewayStartingAt;
+    final elapsed = startedAt == null
+        ? 0
+        : DateTime.now().difference(startedAt).inSeconds;
+    return Material(
+      color: theme.colorScheme.primaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: theme.colorScheme.onPrimaryContainer,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '正在启动本地加速网关（已 ${elapsed}s，最多等 15s）',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onPrimaryContainer,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   /// 已经提示过「网页权限被拒绝」的 origin，避免页面反复请求时刷屏。
@@ -563,10 +655,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     };
   }
 
-  void _notifyPermissionDenied({
-    required String key,
-    required String message,
-  }) {
+  void _notifyPermissionDenied({required String key, required String message}) {
     if (!_deniedPermissionOrigins.add(key)) return;
     if (!mounted) return;
     ToastService.showInfo(message);
@@ -846,6 +935,40 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                         const Expanded(child: Text('桌面版网站')),
                         if (_desktopMode)
                           const Icon(Symbols.check_rounded, size: 18),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'toggle_site_accel',
+                    enabled: !_isPrivate && BrowserUrl.isWebUrl(_currentUrl),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Symbols.bolt_rounded,
+                          fill: _isCurrentAccelerated ? 1 : 0,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _isCurrentAccelerated ? '停止加速当前站点' : '加速当前站点',
+                          ),
+                        ),
+                        if (_isCurrentAccelerated)
+                          const Icon(Symbols.check_rounded, size: 18),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'offline_snapshot',
+                    enabled:
+                        !_isPrivate &&
+                        !_snapshotSaving &&
+                        BrowserUrl.isWebUrl(_currentUrl),
+                    child: Row(
+                      children: [
+                        const Icon(Symbols.download_rounded),
+                        const SizedBox(width: 8),
+                        Text(_snapshotSaving ? '正在保存离线快照…' : '保存离线快照'),
                       ],
                     ),
                   ),
@@ -1306,6 +1429,14 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                     _buildNewTabPage(theme),
                   if (_loadFailure != null && _webViewSnapshot == null)
                     _buildErrorPage(theme, _loadFailure!),
+                  // B1：网关启动中给可见进度，别让加速页面加载前整页空白。
+                  if (_gatewayStartDepth > 0 && _webViewSnapshot == null)
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: _buildGatewayStartingBanner(theme),
+                    ),
                   if (_webViewSnapshot != null)
                     Positioned.fill(
                       child: RepaintBoundary(
@@ -1468,6 +1599,15 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     );
   }
 
+  /// 错误页只显示一行失败原因摘要（B6）；完整原文留在网络设置/诊断日志。
+  static String? _proxyErrorSummary() {
+    final error = NetworkSettingsService.instance.proxyService.lastError
+        ?.trim();
+    if (error == null || error.isEmpty) return null;
+    final oneLine = error.replaceAll(RegExp(r'\s+'), ' ');
+    return oneLine.length <= 120 ? oneLine : '${oneLine.substring(0, 120)}…';
+  }
+
   /// 主文档加载失败时盖在 WebView 上的提示页。
   ///
   /// 保留原 WebView 不销毁：点「重试」直接 reload，失败多半是网络问题，
@@ -1524,6 +1664,25 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
               ),
               textAlign: TextAlign.center,
             ),
+            // B6：直接显示一行失败原因摘要，完整错误仍可在网络设置里复制。
+            if (_proxyErrorSummary() case final proxyError?) ...[
+              const SizedBox(height: 6),
+              GestureDetector(
+                onTap: () {
+                  Clipboard.setData(ClipboardData(text: proxyError));
+                  ToastService.showInfo('失败原因已复制');
+                },
+                child: Text(
+                  '原因：$proxyError',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            ],
             const SizedBox(height: 8),
             OutlinedButton.icon(
               onPressed: () => Navigator.push(
@@ -1819,6 +1978,184 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     await controller.reload();
   }
 
+  /// A1：为当前站点一键启用/停用加速。
+  ///
+  /// 复用 Wave A 修好的 [NetworkSettingsService.restartProxy]（真 stop+start、
+  /// 返回真实结果、同刻只允许一次）；这里再加 350ms 去抖，避免菜单连点把
+  /// 在途请求反复打断。新增范围会扩大设备 CA 的解密面，必须先二次确认。
+  Future<void> _toggleCurrentSiteAcceleration() async {
+    if (_isPrivate) {
+      ToastService.showInfo('无痕标签不提供一键加速（改动会写入全局加速范围）');
+      return;
+    }
+    if (!BrowserUrl.isWebUrl(_currentUrl)) {
+      ToastService.showInfo('当前页面不是网页，无法加速');
+      return;
+    }
+    final now = DateTime.now();
+    final lastAt = _lastSiteAccelToggleAt;
+    if (lastAt != null && now.difference(lastAt) < _siteAccelDebounce) {
+      // 350ms 去抖：菜单关闭/连点时的重复选择只执行一次。
+      return;
+    }
+    _lastSiteAccelToggleAt = now;
+    if (_siteAccelBusy) {
+      ToastService.showInfo('网关正在重启，请稍候');
+      return;
+    }
+
+    final plan = SiteAccelerationToggle.plan(
+      currentHosts: BrowserScopeService.instance.mitmHosts,
+      urlOrHost: _currentUrl,
+    );
+    if (!plan.isValid) {
+      ToastService.showError(plan.error ?? '无法识别站点域名');
+      return;
+    }
+    if (plan.requiresConfirm) {
+      final confirmed = await _confirmSiteAcceleration(plan);
+      if (confirmed != true || !mounted) return;
+    }
+
+    _siteAccelBusy = true;
+    setState(() {});
+    try {
+      await BrowserScopeService.instance.setMitmHosts(plan.nextHosts);
+      final restarted = await NetworkSettingsService.instance.restartProxy();
+      final processMode = NetworkSettingsService.instance.proxyIsProcessMode;
+      if (!mounted) return;
+      final String message;
+      if (plan.enabledAfter) {
+        message = processMode
+            ? '已加入加速范围，但桌面预览为进程模式：不会生效'
+            : restarted
+            ? '已启用 ${plan.host} 加速：刷新页面后生效'
+            : '范围已保存，但网关重启失败（原因见网络设置）';
+      } else {
+        message = processMode
+            ? '已从加速范围移除，但桌面预览为进程模式：不会生效'
+            : restarted
+            ? '已停止加速 ${plan.host}：刷新页面后直连'
+            : '范围已保存，但网关重启失败（原因见网络设置）';
+      }
+      if (processMode) {
+        ToastService.showInfo(message);
+      } else if (restarted) {
+        ToastService.showSuccess(message);
+      } else {
+        ToastService.showError(message);
+      }
+    } catch (e) {
+      if (mounted) ToastService.showError('切换加速失败：$e');
+    } finally {
+      _siteAccelBusy = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<bool?> _confirmSiteAcceleration(SiteAccelerationPlan plan) {
+    return showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(
+          plan.enabledAfter ? '将 ${plan.host} 加入加速范围？' : '停止加速 ${plan.host}？',
+        ),
+        content: Text(plan.confirmReason ?? ''),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(plan.enabledAfter ? '加入并重启网关' : '停止加速'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// A3：把当前页面另存为静态离线快照（zip：HTML + 已抓取图片）。
+  ///
+  /// 只对用户显式点击执行；无痕标签不提供，避免把浏览内容留在磁盘。动态
+  /// 渲染页（Discourse 等）保存后交互失效，提示文案里明确「静态快照」。
+  Future<void> _saveOfflineSnapshot() async {
+    if (_snapshotSaving) return;
+    if (_isPrivate) {
+      ToastService.showInfo('无痕标签不提供离线快照（避免把浏览内容留在磁盘）');
+      return;
+    }
+    final controller = _controller;
+    if (controller == null || !BrowserUrl.isWebUrl(_currentUrl)) {
+      ToastService.showInfo('当前页面不能保存离线快照');
+      return;
+    }
+    setState(() => _snapshotSaving = true);
+    ToastService.showInfo('正在保存离线快照（仅静态内容，动态功能会失效）…');
+    try {
+      final raw = await controller.evaluateJavascript(
+        source: offlineSnapshotCollectScript,
+      );
+      final data = _snapshotPayload(raw);
+      final html = data?['html']?.toString() ?? '';
+      if (html.isEmpty) {
+        ToastService.showError('离线快照保存失败：没有取到页面内容');
+        return;
+      }
+      final returnedUrl = data?['url']?.toString().trim() ?? '';
+      final pageUrl = returnedUrl.isEmpty ? _currentUrl : returnedUrl;
+      final returnedTitle = data?['title']?.toString().trim() ?? '';
+      final title = returnedTitle.isEmpty ? _currentTitle : returnedTitle;
+      final images =
+          (data?['images'] as List?)?.map((e) => e.toString()) ??
+          const <String>[];
+      final result = await OfflineSnapshotService.save(
+        url: pageUrl,
+        title: title,
+        html: html,
+        imageUrls: images,
+      );
+      if (result == null) {
+        ToastService.showError('离线快照保存失败：没有可保存的内容');
+        return;
+      }
+      ref
+          .read(downloadProvider.notifier)
+          .addCompletedFile(
+            url: pageUrl,
+            fileName: p.basename(result.savePath),
+            savePath: result.savePath,
+            fileSize: result.bytes,
+            mimeType: 'application/zip',
+          );
+      if (!mounted) return;
+      final missing = result.missingAssetCount > 0
+          ? '，${result.missingAssetCount} 个图片未抓到'
+          : '';
+      ToastService.show(
+        '离线快照已保存（${result.assetCount} 张图片$missing），可在下载列表查看',
+        actionLabel: '查看',
+        onAction: () => DownloadListPage.navigateTo(),
+      );
+    } catch (e) {
+      ToastService.showError('离线快照保存失败：$e');
+    } finally {
+      if (mounted) setState(() => _snapshotSaving = false);
+    }
+  }
+
+  /// 解析 WebView 注入脚本返回值（Android 可能直接给 Map，WKWebView 给 JSON 串）。
+  static Map<String, dynamic>? _snapshotPayload(Object? raw) {
+    if (raw is Map) return Map<String, dynamic>.from(raw);
+    if (raw is String && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      } catch (_) {}
+    }
+    return null;
+  }
+
   void _handleMenuAction(String action) {
     switch (action) {
       case 'new_tab':
@@ -1841,6 +2178,12 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
         break;
       case 'toggle_desktop':
         _toggleDesktopMode();
+        break;
+      case 'toggle_site_accel':
+        unawaited(_toggleCurrentSiteAcceleration());
+        break;
+      case 'offline_snapshot':
+        unawaited(_saveOfflineSnapshot());
         break;
       case 'reopen_closed':
         final reopened = _tabs.reopenLastClosed();
