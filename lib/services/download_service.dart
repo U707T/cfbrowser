@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'download/download_sweep_notice.dart';
 import 'download/segmented_download.dart';
 import 'network/discourse_dio.dart';
 import '../utils/app_data_dir.dart';
@@ -32,6 +34,15 @@ class DownloadService {
   );
 
   late final Dio _dio;
+  bool _initialized = false;
+
+  /// 启动期清扫结果的一次性提示（Wave B B4）。
+  final DownloadSweepNotice sweepNotice = DownloadSweepNotice();
+
+  Future<int>? _sweepFuture;
+
+  /// 启动期清扫完成（供下载页等待后再取 [sweepNotice]）；未开始为 null。
+  Future<int>? get sweepCompleted => _sweepFuture;
 
   /// 分段下载连续失败后短暂退回单连接，避免同一个坏服务器/坏代理把每次
   /// 下载都拖进「分段卡住 → 闪退」的循环。
@@ -68,6 +79,7 @@ class DownloadService {
       kind: DiscourseDioKind.download,
       receiveTimeout: const Duration(minutes: 30),
     );
+    _initialized = true;
     _cooldownInit = _initSegmentedCooldown();
     debugPrint('[DownloadService] 初始化完成');
   }
@@ -118,10 +130,17 @@ class DownloadService {
   /// 只删除本 App 命名的 `.fluxdo-download-*.part`，以及**内容**以
   /// `fluxdo-reservation-` 开头的占位文件（按内容判断，不按扩展名/文件名，
   /// 避免误删用户文件）。返回删除数量（审计 02-1）。
-  Future<int> sweepStaleDownloadFiles() async {
+  Future<int> sweepStaleDownloadFiles() {
+    return _sweepFuture ??= _doSweepStaleDownloadFiles();
+  }
+
+  Future<int> _doSweepStaleDownloadFiles() async {
     try {
       final directory = await resolveDownloadDirectory();
-      return await sweepStaleDownloadFilesIn(directory);
+      final removed = await sweepStaleDownloadFilesIn(directory);
+      // 下载页首次打开时取走，给一条可关闭的「已清理 N 个残留」提示（B4）。
+      sweepNotice.record(removed);
+      return removed;
     } catch (e) {
       debugPrint('[DownloadService] 清扫下载残留失败: $e');
       return 0;
@@ -307,6 +326,64 @@ class DownloadService {
     final file = File(path);
     if (await file.exists()) {
       await file.writeAsBytes(const <int>[], flush: true);
+    }
+  }
+
+  /// 抓取一个小型资源到内存（离线快照 A3 收集页面图片用）。
+  ///
+  /// 与下载共用同一个 Dio（继承代理/DoH/Cookie 等网络设置），但走流式读取并
+  /// 在超过 [maxBytes] 时立刻取消，避免把超大图片整个读进内存。任何失败都
+  /// 返回 null——快照允许缺图，由调用方把原始地址保留在 HTML 里。
+  Future<Uint8List?> fetchBytesForSnapshot(
+    String url, {
+    int maxBytes = 6 * 1024 * 1024,
+  }) async {
+    if (!_initialized) initialize();
+    StreamSubscription<Uint8List>? subscription;
+    final builder = BytesBuilder(copy: false);
+    final completer = Completer<Uint8List?>();
+    try {
+      final response = await _dio.get<ResponseBody>(
+        url,
+        options: Options(
+          responseType: ResponseType.stream,
+          headers: const {'Accept-Encoding': 'identity'},
+          extra: const {'skipCsrf': true, 'skipAuthCheck': true},
+          receiveTimeout: const Duration(seconds: 30),
+        ),
+      );
+      final body = response.data;
+      if (body == null) return null;
+      subscription = body.stream.listen(
+        (chunk) {
+          if (chunk.isEmpty) return;
+          if (builder.length + chunk.length > maxBytes) {
+            unawaited(subscription?.cancel());
+            if (!completer.isCompleted) completer.complete(null);
+            return;
+          }
+          builder.add(chunk);
+        },
+        onError: (Object error) {
+          if (!completer.isCompleted) completer.complete(null);
+        },
+        onDone: () {
+          if (!completer.isCompleted) completer.complete(builder.takeBytes());
+        },
+        cancelOnError: true,
+      );
+      return await completer.future.timeout(
+        const Duration(seconds: 45),
+        onTimeout: () {
+          unawaited(subscription?.cancel());
+          return null;
+        },
+      );
+    } catch (e) {
+      debugPrint('[DownloadService] 抓取快照资源失败: $e');
+      return null;
+    } finally {
+      await subscription?.cancel();
     }
   }
 

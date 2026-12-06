@@ -27,9 +27,7 @@ Map<String, dynamic> _itemJson({
   };
 }
 
-Future<DownloadNotifier> _notifierWith(
-  List<Map<String, dynamic>> items,
-) async {
+Future<DownloadNotifier> _notifierWith(List<Map<String, dynamic>> items) async {
   SharedPreferences.setMockInitialValues({});
   final prefs = await SharedPreferences.getInstance();
   await prefs.setString('download_items', jsonEncode(items));
@@ -52,6 +50,8 @@ void main() {
 
       expect(notifier.state.single.status, DownloadItemStatus.failed);
       expect(notifier.state.single.progress, 0);
+      // B2：中断原因也要落库，列表能告诉用户为什么失败。
+      expect(notifier.state.single.error, isNotNull);
     });
 
     test('单条坏记录只跳过自己，不清空整表（🔵4）', () async {
@@ -80,6 +80,48 @@ void main() {
       expect(prefs.getString(backupKey), corrupt);
       // 原始键位仍是坏数据，但备份已经保住了现场
       expect(prefs.getString('download_items'), corrupt);
+    });
+  });
+
+  group('下载失败原因（B2）', () {
+    test('error 字段随记录持久化并可再读出', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        'download_items',
+        jsonEncode([
+          {
+            ..._itemJson(
+              id: 'failed',
+              savePath: 'failed.pdf',
+              status: 'failed',
+            ),
+            'error': '网络连接失败',
+          },
+        ]),
+      );
+      final notifier = DownloadNotifier(prefs);
+
+      expect(notifier.state.single.error, '网络连接失败');
+      final raw = prefs.getString('download_items');
+      expect(raw, isNotNull);
+      expect(raw, contains('网络连接失败'));
+    });
+
+    test('新增外部完成文件（离线快照）进入已完成列表', () async {
+      final notifier = await _notifierWith([]);
+      notifier.addCompletedFile(
+        url: 'https://example.com/t/1',
+        fileName: '快照.zip',
+        savePath: '/tmp/快照.zip',
+        fileSize: 1234,
+        mimeType: 'application/zip',
+      );
+
+      expect(notifier.state.single.status, DownloadItemStatus.completed);
+      expect(notifier.state.single.progress, 1);
+      expect(notifier.state.single.fileName, '快照.zip');
+      expect(notifier.state.single.error, isNull);
     });
   });
 

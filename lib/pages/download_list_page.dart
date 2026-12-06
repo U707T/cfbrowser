@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -13,6 +14,7 @@ import 'package:cross_file/cross_file.dart';
 import '../models/download_item.dart';
 import '../utils/share_utils.dart';
 import '../providers/download_provider.dart';
+import '../services/download_service.dart';
 import '../services/local_notification_service.dart';
 import '../services/toast_service.dart';
 import '../utils/time_utils.dart';
@@ -46,9 +48,13 @@ class _DownloadListPageState extends ConsumerState<DownloadListPage> {
   final _scrollController = ScrollController();
   String? _highlightingId;
 
+  /// 本次启动清理掉的下载残留数量（B4）；0 = 不显示提示条。
+  int _sweepNoticeCount = 0;
+
   @override
   void initState() {
     super.initState();
+    unawaited(_loadSweepNotice());
     if (widget.highlightItemId != null) {
       _highlightingId = widget.highlightItemId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -67,12 +73,29 @@ class _DownloadListPageState extends ConsumerState<DownloadListPage> {
     super.dispose();
   }
 
+  /// 等启动期清扫结束再取一次性提示；没有残留就不显示（B4）。
+  Future<void> _loadSweepNotice() async {
+    final service = DownloadService.instance;
+    final pendingSweep = service.sweepCompleted;
+    if (pendingSweep != null) {
+      try {
+        await pendingSweep;
+      } catch (_) {}
+    }
+    final count = service.sweepNotice.take();
+    if (!mounted || count <= 0) return;
+    setState(() => _sweepNoticeCount = count);
+  }
+
   void _scrollToItem(String id) {
     final downloads = ref.read(downloadProvider);
     final index = downloads.indexWhere((e) => e.id == id);
     if (index < 0) return;
     // 每项约 80px 高 + 12px 间距
-    final offset = (index * 92.0).clamp(0.0, _scrollController.position.maxScrollExtent);
+    final offset = (index * 92.0).clamp(
+      0.0,
+      _scrollController.position.maxScrollExtent,
+    );
     _scrollController.animateTo(
       offset,
       duration: const Duration(milliseconds: 300),
@@ -97,78 +120,133 @@ class _DownloadListPageState extends ConsumerState<DownloadListPage> {
             ),
         ],
       ),
-      body: downloads.isEmpty
-          ? mojianEmptyState(context, Symbols.download_rounded, context.l10n.myBrowser_downloadEmpty) ?? Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Symbols.download_rounded,
-                      size: 64,
-                      color: theme.colorScheme.onSurfaceVariant
-                          .withValues(alpha: 0.4)),
-                  const SizedBox(height: 16),
-                  Text(
-                    context.l10n.myBrowser_downloadEmpty,
-                    style: theme.textTheme.bodyLarge?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
+      body: Column(
+        children: [
+          // B4：本次启动清过残留才显示，可关闭；取走计数后同一次启动不再弹。
+          if (_sweepNoticeCount > 0) _buildSweepCleanupNotice(theme),
+          Expanded(
+            child: downloads.isEmpty
+                ? mojianEmptyState(
+                        context,
+                        Symbols.download_rounded,
+                        context.l10n.myBrowser_downloadEmpty,
+                      ) ??
+                      Center(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Symbols.download_rounded,
+                              size: 64,
+                              color: theme.colorScheme.onSurfaceVariant
+                                  .withValues(alpha: 0.4),
+                            ),
+                            const SizedBox(height: 16),
+                            Text(
+                              context.l10n.myBrowser_downloadEmpty,
+                              style: theme.textTheme.bodyLarge?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                : SwipeActionScope(
+                    child: ListView.builder(
+                      controller: _scrollController,
+                      padding: const EdgeInsets.all(16),
+                      itemCount: downloads.length,
+                      itemBuilder: (context, index) {
+                        final item = downloads[index];
+                        final isHighlighted = item.id == _highlightingId;
+
+                        return Padding(
+                          padding: EdgeInsets.only(
+                            bottom: index < downloads.length - 1 ? 12 : 0,
+                          ),
+                          child: SwipeActionCell(
+                            key: ValueKey(item.id),
+                            trailingActions: [
+                              // Linux 上 share_plus 不支持分享文件,隐藏该动作
+                              if (item.status == DownloadItemStatus.completed &&
+                                  ShareUtils.canShareFiles)
+                                SwipeAction(
+                                  icon: Symbols.share_rounded,
+                                  color: Colors.blue,
+                                  label: S.current.common_share,
+                                  onPressed: () => _shareFile(item),
+                                ),
+                              SwipeAction(
+                                icon: Symbols.delete_rounded,
+                                color: Colors.red,
+                                label: S.current.myBrowser_delete,
+                                onPressed: () => ref
+                                    .read(downloadProvider.notifier)
+                                    .removeById(item.id),
+                              ),
+                            ],
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 800),
+                              decoration: BoxDecoration(
+                                color: isHighlighted
+                                    ? theme.colorScheme.primary.withValues(
+                                        alpha: 0.12,
+                                      )
+                                    : Colors.transparent,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: _DownloadCard(
+                                item: item,
+                                onTap: () => _handleTap(item),
+                                onLongPress: () => _showItemActions(item),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
-                ],
-              ),
-            )
-          : SwipeActionScope(
-              child: ListView.builder(
-                controller: _scrollController,
-                padding: const EdgeInsets.all(16),
-                itemCount: downloads.length,
-                itemBuilder: (context, index) {
-                  final item = downloads[index];
-                  final isHighlighted = item.id == _highlightingId;
+          ),
+        ],
+      ),
+    );
+  }
 
-                  return Padding(
-                    padding: EdgeInsets.only(
-                        bottom: index < downloads.length - 1 ? 12 : 0),
-                    child: SwipeActionCell(
-                      key: ValueKey(item.id),
-                      trailingActions: [
-                        // Linux 上 share_plus 不支持分享文件,隐藏该动作
-                        if (item.status == DownloadItemStatus.completed &&
-                            ShareUtils.canShareFiles)
-                          SwipeAction(
-                            icon: Symbols.share_rounded,
-                            color: Colors.blue,
-                            label: S.current.common_share,
-                            onPressed: () => _shareFile(item),
-                          ),
-                        SwipeAction(
-                          icon: Symbols.delete_rounded,
-                          color: Colors.red,
-                          label: S.current.myBrowser_delete,
-                          onPressed: () => ref
-                              .read(downloadProvider.notifier)
-                              .removeById(item.id),
-                        ),
-                      ],
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 800),
-                        decoration: BoxDecoration(
-                          color: isHighlighted
-                              ? theme.colorScheme.primary
-                                  .withValues(alpha: 0.12)
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: _DownloadCard(
-                          item: item,
-                          onTap: () => _handleTap(item),
-                          onLongPress: () => _showItemActions(item),
-                        ),
-                      ),
-                    ),
-                  );
-                },
+  /// B4：启动期下载残留清理的一次性提示条。
+  Widget _buildSweepCleanupNotice(ThemeData theme) {
+    return Material(
+      color: theme.colorScheme.secondaryContainer.withValues(alpha: 0.6),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+        child: Row(
+          children: [
+            Icon(
+              Symbols.cleaning_services_rounded,
+              size: 18,
+              color: theme.colorScheme.onSecondaryContainer,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                '已清理 $_sweepNoticeCount 个上次中断的下载残留',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSecondaryContainer,
+                ),
               ),
             ),
+            IconButton(
+              tooltip: '关闭',
+              visualDensity: VisualDensity.compact,
+              icon: Icon(
+                Symbols.close_rounded,
+                size: 18,
+                color: theme.colorScheme.onSecondaryContainer,
+              ),
+              onPressed: () => setState(() => _sweepNoticeCount = 0),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -312,7 +390,8 @@ class _DownloadListPageState extends ConsumerState<DownloadListPage> {
               Navigator.pop(ctx);
             },
             style: FilledButton.styleFrom(
-                backgroundColor: Theme.of(ctx).colorScheme.error),
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+            ),
             child: Text(S.current.myBrowser_clearCompleted),
           ),
         ],
@@ -359,8 +438,9 @@ class _DownloadCard extends StatelessWidget {
                 children: [
                   Text(
                     item.fileName,
-                    style: theme.textTheme.titleSmall
-                        ?.copyWith(fontWeight: FontWeight.w500),
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w500,
+                    ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -371,15 +451,17 @@ class _DownloadCard extends StatelessWidget {
                         Text(
                           _formatSize(item.fileSize),
                           style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant),
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
                         ),
                         const SizedBox(width: 8),
                       ],
                       Text(
                         TimeUtils.formatRelativeTime(item.createdAt),
                         style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                            fontSize: 11),
+                          color: theme.colorScheme.onSurfaceVariant,
+                          fontSize: 11,
+                        ),
                       ),
                       const SizedBox(width: 8),
                       Text(
@@ -396,6 +478,20 @@ class _DownloadCard extends StatelessWidget {
                     M3eLinearProgress(
                       value: item.progress > 0 ? item.progress : null,
                       trackColor: theme.colorScheme.surfaceContainerHighest,
+                    ),
+                  ],
+                  // B2：失败原因落库后显示在失败项下方；重试会新建记录自然清空。
+                  if (item.status == DownloadItemStatus.failed &&
+                      (item.error?.isNotEmpty ?? false)) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '原因：${item.error}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.error,
+                        fontSize: 11,
+                      ),
                     ),
                   ],
                 ],

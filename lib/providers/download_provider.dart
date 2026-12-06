@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/download_item.dart';
 import '../pages/download_list_page.dart';
+import '../services/download/download_failure_summary.dart';
 import '../services/download_service.dart';
 import '../services/toast_service.dart';
 import '../l10n/s.dart';
@@ -65,7 +66,9 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
   static void _preserveCorruptJson(SharedPreferences prefs, String raw) {
     final backupKey =
         '${_storageKey}_corrupt_${DateTime.now().millisecondsSinceEpoch}';
-    unawaited(prefs.setString(backupKey, raw).then((_) {}, onError: (Object _) {}));
+    unawaited(
+      prefs.setString(backupKey, raw).then((_) {}, onError: (Object _) {}),
+    );
     debugPrint('[DownloadProvider] 下载记录 JSON 损坏，已备份到 $backupKey');
   }
 
@@ -85,11 +88,41 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     state = [
       for (final item in state)
         item.status == DownloadItemStatus.downloading
-            ? item.copyWith(status: DownloadItemStatus.failed, progress: 0)
+            ? item.copyWith(
+                status: DownloadItemStatus.failed,
+                progress: 0,
+                error: '上次下载被中断',
+              )
             : item,
     ];
     _save();
     debugPrint('[DownloadProvider] 已将上次中断的下载记录标记为失败');
+  }
+
+  /// 记录一条已完成的本地文件（离线快照等外部生成的文件，Wave B A3）。
+  ///
+  /// 复用下载列表：条目直接是 completed，不参与取消/重试。
+  void addCompletedFile({
+    required String url,
+    required String fileName,
+    required String savePath,
+    required int fileSize,
+    String? mimeType,
+  }) {
+    final id = '${DateTime.now().microsecondsSinceEpoch}-${_idSeq++}';
+    final item = DownloadItem(
+      id: id,
+      url: url,
+      fileName: fileName,
+      savePath: savePath,
+      fileSize: fileSize,
+      createdAt: DateTime.now(),
+      status: DownloadItemStatus.completed,
+      progress: 1,
+      mimeType: mimeType,
+    );
+    state = [item, ...state];
+    _save();
   }
 
   /// 发起下载
@@ -206,7 +239,12 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
         debugPrint('[DownloadProvider] 下载已取消: $actualFileName');
       } else {
         debugPrint('[DownloadProvider] 下载失败: $e');
-        _updateItem(id, status: DownloadItemStatus.failed);
+        _updateItem(
+          id,
+          status: DownloadItemStatus.failed,
+          error: DownloadFailureSummary.describe(e),
+          updateError: true,
+        );
         // 原位变色，避免退场动画期间又插入一条导致同屏两条
         toastHandle.complete(
           S.current.myBrowser_downloadFailed,
@@ -216,7 +254,12 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     } catch (e) {
       await _releaseQuietly(reservation);
       debugPrint('[DownloadProvider] 下载异常: $e');
-      _updateItem(id, status: DownloadItemStatus.failed);
+      _updateItem(
+        id,
+        status: DownloadItemStatus.failed,
+        error: DownloadFailureSummary.describe(e),
+        updateError: true,
+      );
       toastHandle.complete(
         S.current.myBrowser_downloadFailed,
         type: ToastType.error,
@@ -251,7 +294,12 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
   void cancel(String id) {
     _cancelTokens[id]?.cancel();
     _cancelTokens.remove(id);
-    _updateItem(id, status: DownloadItemStatus.failed);
+    _updateItem(
+      id,
+      status: DownloadItemStatus.failed,
+      error: '已取消',
+      updateError: true,
+    );
   }
 
   /// 删除记录（同时删除本地文件）
@@ -297,22 +345,37 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     DownloadItemStatus? status,
     double? progress,
     int? fileSize,
+    String? error,
+    bool updateError = false,
   }) {
     state = [
       for (final item in state)
         if (item.id == id)
-          item.copyWith(
-            fileName: fileName,
-            savePath: savePath,
-            status: status,
-            progress: progress,
-            fileSize: fileSize,
+          _withOptionalError(
+            item.copyWith(
+              fileName: fileName,
+              savePath: savePath,
+              status: status,
+              progress: progress,
+              fileSize: fileSize,
+            ),
+            error,
+            updateError,
           )
         else
           item,
     ];
-    // 只在状态变更或文件名更新时持久化，避免进度更新频繁写入
-    if (status != null || fileName != null) _save();
+    // 只在状态变更、文件名更新或失败原因更新时持久化，避免进度更新频繁写入
+    if (status != null || fileName != null || updateError) _save();
+  }
+
+  static DownloadItem _withOptionalError(
+    DownloadItem item,
+    String? error,
+    bool updateError,
+  ) {
+    if (!updateError) return item;
+    return item.copyWith(error: error);
   }
 
   /// 持久化到 SharedPreferences

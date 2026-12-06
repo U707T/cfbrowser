@@ -53,28 +53,32 @@ class _BrowserScopePageState extends State<BrowserScopePage> {
     setState(() => _saving = true);
     final messenger = ScaffoldMessenger.maybeOf(context);
     try {
-      final hosts = await BrowserScopeService.instance.setMitmHosts(
+      final update = await BrowserScopeService.instance.setMitmHosts(
         _parseHosts(),
       );
+      final hosts = update.accepted;
       final ip = _ipController.text.trim();
-      await NetworkSettingsService.instance.setServerIp(
-        ip.isEmpty ? null : ip,
-      );
+      await NetworkSettingsService.instance.setServerIp(ip.isEmpty ? null : ip);
       // 范围与出口 IP 都是网关启动参数，改完必须重启才生效。
       // restartProxy 现在会真的 stop + start，并返回真实结果（🟡1）。
       final restarted = await NetworkSettingsService.instance.restartProxy();
-      final processMode =
-          NetworkSettingsService.instance.proxyIsProcessMode;
+      final processMode = NetworkSettingsService.instance.proxyIsProcessMode;
       if (!mounted) return;
       _hostsController.text = hosts.join('\n');
+      // B3：被静默丢弃的输入要当场说清楚（截断到 3 项，别盖住保存成功反馈）。
+      final ignoredHint = update.hasRejected
+          ? '；已忽略 ${update.rejected.length} 项非法输入：'
+                '${update.rejected.take(3).join('、')}'
+                '${update.rejected.length > 3 ? ' 等' : ''}'
+          : '';
       // 桌面进程模式不支持下发范围：要明确说「不生效」，不能假报已重启（🟡7）。
       final String message;
       if (processMode) {
-        message = '已保存，但当前桌面预览为进程模式：加速范围不会生效（详见网络设置）';
+        message = '已保存，但当前桌面预览为进程模式：加速范围不会生效（详见网络设置）$ignoredHint';
       } else if (restarted) {
-        message = '已保存，网关已重启：${hosts.join('、')}';
+        message = '已保存，网关已重启：${hosts.join('、')}$ignoredHint';
       } else {
-        message = '设置已保存，但网关未启动（原因见网络设置）';
+        message = '设置已保存，但网关未启动（原因见网络设置）$ignoredHint';
       }
       messenger?.showSnackBar(SnackBar(content: Text(message)));
     } catch (e) {

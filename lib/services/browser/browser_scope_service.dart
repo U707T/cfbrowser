@@ -1,5 +1,26 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// [BrowserScopeService.setMitmHosts] 的结果（Wave B B3）。
+///
+/// [accepted] 是归一化后的最终范围（去协议/端口/路径、小写、去重、保序）；
+/// [rejected] 是被静默丢弃的原始输入（`*.example.com/path`、`localhost` 等），
+/// 供保存提示列出「已忽略 N 项」。
+class MitmHostsUpdate {
+  const MitmHostsUpdate({
+    required this.accepted,
+    required this.rejected,
+    required this.restoredDefaults,
+  });
+
+  final List<String> accepted;
+  final List<String> rejected;
+
+  /// 全部输入都非法，范围回落到默认值（不能把范围清空）。
+  final bool restoredDefaults;
+
+  bool get hasRejected => rejected.isNotEmpty;
+}
+
 /// cfbrowser 的「浏览器域名范围」配置。
 ///
 /// 上游 fluxdo/cfluxdo 把 MITM（ECH 改写）范围写死成 `linux.do` 一个域，
@@ -60,19 +81,37 @@ class BrowserScopeService {
     _hosts = normalized;
   }
 
-  /// 保存新的范围，返回归一化后的结果。
+  /// 保存新的范围，返回归一化结果与被忽略的输入（Wave B B3）。
+  ///
+  /// [MitmHostsUpdate.rejected] 保留用户原始输入，调用方可在保存提示里
+  /// 列出来，改完不用再刷新页面才发现没生效。
   ///
   /// 调用方负责在保存后重启网关（[NetworkSettingsService.restartProxy]）才生效。
-  Future<List<String>> setMitmHosts(
+  Future<MitmHostsUpdate> setMitmHosts(
     List<String> hosts, {
     SharedPreferences? prefs,
   }) async {
-    final normalized = normalizeAll(hosts);
+    final accepted = <String>[];
+    final rejected = <String>[];
+    for (final raw in hosts) {
+      final host = normalizeHost(raw);
+      if (host == null) {
+        final trimmed = raw.trim();
+        if (trimmed.isNotEmpty) rejected.add(trimmed);
+        continue;
+      }
+      if (!accepted.contains(host)) accepted.add(host);
+    }
     // 不允许清空：空范围会被 Rust 解释成「全部 MITM」，反而比默认更宽
-    _hosts = normalized.isEmpty ? const [...defaultHosts] : normalized;
+    final restoredDefaults = accepted.isEmpty;
+    _hosts = restoredDefaults ? const [...defaultHosts] : accepted;
     final p = prefs ?? await SharedPreferences.getInstance();
     await p.setStringList(_hostsKey, _hosts);
-    return mitmHosts;
+    return MitmHostsUpdate(
+      accepted: mitmHosts,
+      rejected: rejected,
+      restoredDefaults: restoredDefaults,
+    );
   }
 
   /// [host] 是否落在范围内（自身或子域）

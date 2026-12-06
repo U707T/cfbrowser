@@ -82,7 +82,62 @@ void main() {
         await service.setMitmHosts(['linux.do'], prefs: prefs);
         expect(service.coveredHosts, isNot(contains('cdn.ldstatic.com')));
       } finally {
-        await service.setMitmHosts(BrowserScopeService.defaultHosts, prefs: prefs);
+        await service.setMitmHosts(
+          BrowserScopeService.defaultHosts,
+          prefs: prefs,
+        );
+      }
+    });
+  });
+
+  group('保存结果列出被忽略输入（B3）', () {
+    test('归一化成功项进 accepted，非法项进 rejected', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final prefs = await SharedPreferences.getInstance();
+      final service = BrowserScopeService.instance;
+      try {
+        final update = await service.setMitmHosts([
+          'https://Example.com/path',
+          'example.com',
+          '*.bad',
+          'localhost',
+          '',
+          'not a host!',
+        ], prefs: prefs);
+
+        expect(update.accepted, ['example.com'], reason: 'URL 归一化为域名并按首次出现去重');
+        expect(
+          update.rejected,
+          containsAll(['*.bad', 'localhost', 'not a host!']),
+        );
+        expect(update.hasRejected, isTrue);
+        expect(update.restoredDefaults, isFalse);
+        expect(service.mitmHosts, update.accepted);
+      } finally {
+        await service.setMitmHosts(
+          BrowserScopeService.defaultHosts,
+          prefs: prefs,
+        );
+      }
+    });
+
+    test('全部非法时回落默认范围，不会把范围清空', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final prefs = await SharedPreferences.getInstance();
+      final service = BrowserScopeService.instance;
+      try {
+        final update = await service.setMitmHosts([
+          'bad',
+          'localhost',
+        ], prefs: prefs);
+        expect(update.accepted, containsAll(BrowserScopeService.defaultHosts));
+        expect(update.restoredDefaults, isTrue);
+        expect(update.rejected, hasLength(2));
+      } finally {
+        await service.setMitmHosts(
+          BrowserScopeService.defaultHosts,
+          prefs: prefs,
+        );
       }
     });
   });
