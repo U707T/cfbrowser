@@ -19,6 +19,7 @@ import '../services/migration_notice.dart';
 import '../services/toast_service.dart';
 import '../utils/dialog_utils.dart';
 import 'login_page.dart';
+import '../services/network/doh/gateway_proxy_state.dart';
 import '../services/network/doh/network_settings_service.dart';
 import '../widgets/browser/browser_tabs_sheet.dart';
 import '../widgets/browser/quick_access_grid.dart';
@@ -51,9 +52,19 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
   final _scrollController = ScrollController();
   List<WebHistoryItem> _urlSuggestions = const [];
 
+  /// B1：网关启动耗时（启动中状态行显示「已 Ns」）。
+  DateTime? _gatewayStartingAt;
+  Timer? _gatewayElapsedTimer;
+
   @override
   void initState() {
     super.initState();
+    NetworkSettingsService.instance.isApplying.addListener(
+      _onGatewayApplyChanged,
+    );
+    NetworkSettingsService.instance.restartPhase.addListener(
+      _onGatewayApplyChanged,
+    );
     // 失焦、滚动首页时收起补全建议（🔵1）
     _focusNode.addListener(_onFocusChanged);
     _scrollController.addListener(_onListScrolled);
@@ -73,10 +84,43 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
 
   @override
   void dispose() {
+    NetworkSettingsService.instance.isApplying.removeListener(
+      _onGatewayApplyChanged,
+    );
+    NetworkSettingsService.instance.restartPhase.removeListener(
+      _onGatewayApplyChanged,
+    );
+    _gatewayElapsedTimer?.cancel();
     _urlController.dispose();
     _focusNode.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  /// 网关开始/结束应用状态时维护「已 Ns」计时器（B1）。
+  void _onGatewayApplyChanged() {
+    final applying = NetworkSettingsService.instance.isApplying.value;
+    if (applying) {
+      _gatewayStartingAt ??= DateTime.now();
+      _gatewayElapsedTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      _gatewayStartingAt = null;
+      _gatewayElapsedTimer?.cancel();
+      _gatewayElapsedTimer = null;
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _retryGateway() async {
+    final ok = await NetworkSettingsService.instance.restartProxy();
+    if (!mounted) return;
+    if (ok) {
+      ToastService.showSuccess('本地加速网关已重启');
+    } else {
+      ToastService.showError('重启失败，原因见网络设置');
+    }
   }
 
   void _onFocusChanged() {
@@ -473,26 +517,48 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
           AnimatedBuilder(
             // Y3：首页状态行消费网关运行/失败状态与优选赢家，启动失败要在
             // 主路径可见，而不是只藏在「网络设置」一页里。
+            // B1：并入 isApplying/restartPhase，区分「启动中/停止中/待命/关闭」。
             animation: Listenable.merge([
               NetworkSettingsService.instance.notifier,
               NetworkSettingsService.instance.selectStatusNotifier,
+              NetworkSettingsService.instance.isApplying,
+              NetworkSettingsService.instance.restartPhase,
             ]),
             builder: (context, _) {
               final service = NetworkSettingsService.instance;
               final serverIp = service.current.serverIp;
               final winnerIp = service.selectStatusNotifier.value?.winnerIp;
-              final failed = service.lastStartFailed;
+              final state = service.proxyState;
+              final phase = service.restartPhase.value;
+              final startedAt = _gatewayStartingAt;
+              final elapsed = startedAt == null
+                  ? 0
+                  : DateTime.now().difference(startedAt).inSeconds;
+              final hasFixedIp = serverIp != null && serverIp.isNotEmpty;
               final String text;
-              if (failed) {
-                text = '本地加速网关启动失败：点此查看网络设置';
-              } else if (service.proxyService.isRunning) {
-                text = winnerIp != null && winnerIp.isNotEmpty
-                    ? '本地加速网关运行中：出口 $winnerIp'
-                    : '本地加速网关运行中';
-              } else {
-                text = serverIp == null || serverIp.isEmpty
-                    ? 'Linux.do 加速：按需启用（仅站内）'
-                    : 'Linux.do 固定出口：$serverIp';
+              IconData icon = Symbols.bolt_rounded;
+              var isError = false;
+              switch (state) {
+                case GatewayProxyState.starting:
+                  text = phase == GatewayRestartPhase.stopping
+                      ? '本地加速网关：正在停止旧网关（已 ${elapsed}s）'
+                      : '本地加速网关：启动中（已 ${elapsed}s，最多 15s）';
+                case GatewayProxyState.running:
+                  text = winnerIp != null && winnerIp.isNotEmpty
+                      ? '本地加速网关运行中：出口 $winnerIp'
+                      : '本地加速网关运行中';
+                case GatewayProxyState.failed:
+                  icon = Symbols.error_rounded;
+                  isError = true;
+                  text = '本地加速网关启动失败：点此查看网络设置';
+                case GatewayProxyState.standby:
+                  text = hasFixedIp
+                      ? 'Linux.do 固定出口：$serverIp（按需启用）'
+                      : 'Linux.do 加速：按需启用（首次访问加速站点时启动）';
+                case GatewayProxyState.off:
+                  text = hasFixedIp
+                      ? 'Linux.do 固定出口：$serverIp（加速已关闭）'
+                      : 'Linux.do 加速：已关闭（范围内站点走直连）';
               }
               return InkWell(
                 onTap: _openNetworkSettings,
@@ -505,9 +571,9 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
                   child: Row(
                     children: [
                       Icon(
-                        failed ? Symbols.error_rounded : Symbols.bolt_rounded,
+                        icon,
                         size: 16,
-                        color: failed
+                        color: isError
                             ? theme.colorScheme.error
                             : theme.colorScheme.primary,
                       ),
@@ -516,10 +582,19 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
                         child: Text(
                           text,
                           style: theme.textTheme.bodySmall?.copyWith(
-                            color: failed ? theme.colorScheme.error : null,
+                            color: isError ? theme.colorScheme.error : null,
                           ),
                         ),
                       ),
+                      if (state == GatewayProxyState.failed)
+                        TextButton(
+                          onPressed: _retryGateway,
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          child: const Text('重试'),
+                        ),
                       Icon(
                         Symbols.chevron_right_rounded,
                         size: 16,

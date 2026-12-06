@@ -5,6 +5,7 @@ import 'package:app_icons/app_icons.dart';
 import 'package:flutter/services.dart';
 
 import '../../../l10n/s.dart';
+import '../../../services/network/doh/gateway_proxy_state.dart';
 import '../../../services/network/doh/network_settings_service.dart';
 import '../../../services/network/doh/webview_mitm_policy.dart';
 import '../../../services/network/doh_proxy/cert_preference_service.dart';
@@ -14,7 +15,9 @@ import '../../../services/network/vpn_auto_toggle_service.dart';
 import '../../../services/network/webview/webview_adapter_settings_service.dart';
 import '../../../services/toast_service.dart';
 import '../../../services/windows_webview_environment_service.dart';
+
 import 'package:m3e_ui/m3e_ui.dart';
+
 import '../doh_detail_settings_page.dart';
 import 'ios_cert_install_dialog.dart';
 
@@ -31,6 +34,7 @@ class DohSettingsCard extends StatelessWidget {
       animation: Listenable.merge([
         service.notifier,
         service.isApplying,
+        service.restartPhase,
         vpnService.enabledNotifier,
         vpnService.vpnActiveNotifier,
         vpnService.suppressionNotifier,
@@ -291,7 +295,11 @@ class _DohSettingsCardInner extends StatelessWidget {
                         color: theme.colorScheme.primary,
                       ),
                     ),
-                    label: service.wasRunningBeforeApply
+                    label:
+                        service.restartPhase.value ==
+                            GatewayRestartPhase.stopping
+                        ? '正在停止…'
+                        : service.wasRunningBeforeApply
                         ? context.l10n.dohSettings_restarting
                         : context.l10n.dohSettings_starting,
                     color: theme.colorScheme.primary,

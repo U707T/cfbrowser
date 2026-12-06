@@ -32,6 +32,7 @@ import 'cfhub_api.dart';
 import 'cfhub_probe_auth_service.dart';
 import 'custom_node_input.dart';
 import 'doh_resolver.dart';
+import 'gateway_proxy_state.dart';
 import 'webview_mitm_policy.dart';
 import '../doh_proxy/proxy_leaf_trust.dart';
 
@@ -379,6 +380,23 @@ class NetworkSettingsService {
   bool get pendingStart => _pendingStart;
   int get dnsCacheEntryCount => dnsCacheStatsNotifier.value.visibleHostEntries;
 
+  /// 网关重启阶段（B1）：设置页/首页据此显示「停止中/启动中」，
+  /// 而不是只给一个不说明阶段的转圈。
+  final ValueNotifier<GatewayRestartPhase> restartPhase = ValueNotifier(
+    GatewayRestartPhase.idle,
+  );
+
+  /// 当前网关对用户可见的状态（Wave B B1）。
+  ///
+  /// 首页状态行、网络设置卡、网页加载提示都消费这个枚举，避免各处自己用
+  /// `isRunning + lastStartFailed` 拼出不一致的文案。
+  GatewayProxyState get proxyState => GatewayProxyStateResolver.resolve(
+    applying: isApplying.value,
+    running: _rustProxyService.isRunning,
+    startFailed: _lastStartFailed,
+    standby: _standby,
+  );
+
   /// 获取代理服务（优先使用 Rust 代理）
   DohProxyService get proxyService => _rustProxyService;
 
@@ -538,10 +556,7 @@ class NetworkSettingsService {
   ];
 
   /// 内置服务器：cfluxdo 加速排第一，作为默认服务器
-  List<DohServer> get _builtInServers => [
-    ?_accelServer,
-    ..._defaultServers,
-  ];
+  List<DohServer> get _builtInServers => [?_accelServer, ..._defaultServers];
 
   String get _defaultServerUrl => _builtInServers.first.url;
 
@@ -1298,18 +1313,42 @@ class NetworkSettingsService {
   ///
   /// 返回 true 表示重启后网关真的在跑；false 表示未启动/启动失败，
   /// 调用方据此给真实反馈。
-  Future<bool> restartProxy() async {
+  Future<bool> restartProxy() {
+    final existing = _restartInFlight;
+    if (existing != null) return existing;
+    final future = _doRestartProxy();
+    _restartInFlight = future;
+    return future;
+  }
+
+  /// 同一时刻只允许一次重启（A1 一键开关与设置页按钮可能同时触发）。
+  Future<bool>? _restartInFlight;
+
+  Future<bool> _doRestartProxy() async {
     // 设置页/网络卡主动重启视为用户要求启用加速，不再保持待命。
     _standby = false;
     _beginApply(enabled: _shouldRunProxyProcess);
     // 先停掉旧网关：快照相同的 start() 是 no-op，只有 stop 才能清掉
     // 坏优选 IP / 端口异常 / MITM 证书没跟上等运行态问题。
-    if (_rustProxyService.isRunning) {
-      await _rustProxyService.stop();
+    try {
+      if (_rustProxyService.isRunning) {
+        restartPhase.value = GatewayRestartPhase.stopping;
+        await _rustProxyService.stop();
+      }
+      restartPhase.value = GatewayRestartPhase.starting;
+      await _applyProxyState();
+      return !_lastStartFailed && _rustProxyService.isRunning;
+    } catch (e) {
+      // 重启链路的异常不要让调用方（UI 按钮）收到未处理异常：标记失败并
+      // 返回 false，界面能给出「重启失败」而不是静默。
+      debugPrint('[DOH] 重启网关失败: $e');
+      _setStartFailed(true);
+      return false;
+    } finally {
+      restartPhase.value = GatewayRestartPhase.idle;
+      _restartInFlight = null;
+      _touch();
     }
-    await _applyProxyState();
-    _touch();
-    return !_lastStartFailed && _rustProxyService.isRunning;
   }
 
   /// 检查代理是否仍然存活，若已意外停止则自动重启
