@@ -190,20 +190,44 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
+          APK=cfbrowser-arm64-v8a.apk
           EXPECTED=$(keytool -list -v -keystore android/keystore/release.jks \
             -storepass:env KEYSTORE_PASSWORD \
             | sed -n 's/.*SHA256: //p' | head -1 | tr -d ':' | tr 'A-Z' 'a-z')
           echo "expected=$EXPECTED"
-          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)
+          test -n "$EXPECTED"
+
+          # runner 镜像的 build-tools 会持续增加新版本，取最新的一版即可
+          APKSIGNER=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" \
+            -name apksigner -type f | sort -V | tail -1)
+          echo "apksigner=$APKSIGNER"
           test -n "$APKSIGNER"
-          GOT=$("$APKSIGNER" verify --verbose --print-certs cfbrowser-arm64-v8a.apk \
-            | sed -n 's/Signer #1 certificate SHA-256 digest: //p' | tr 'A-Z' 'a-z')
+          "$APKSIGNER" --version
+
+          if ! "$APKSIGNER" verify --verbose --print-certs "$APK" > apk-verify.log 2>&1; then
+            cat apk-verify.log
+            echo "::error::apksigner 校验 APK 失败"
+            exit 1
+          fi
+          cat apk-verify.log
+
+          # build-tools 37 起证书信息按签名方案分组（V3.0 Signer: ...），
+          # 36 及更早是 Signer #1；统一按 "certificate SHA-256 digest" 取值，
+          # 并排除 public key digest 行。多个签名者时 sort -u 会留下多行，
+          # 下面的等值比较自然失败。
+          GOT=$(grep 'certificate SHA-256 digest:' apk-verify.log \
+            | sed 's/.*certificate SHA-256 digest: *//' \
+            | tr -d ':' | tr 'A-Z' 'a-z' | sort -u || true)
           echo "apk -> $GOT"
-          if [ -z "$EXPECTED" ] || [ "$GOT" != "$EXPECTED" ]; then
+          if [ -z "$GOT" ] || [ "$GOT" != "$EXPECTED" ]; then
             echo "::error::APK 的签名指纹与预期不符（回落成 debug 签名了？）"
             exit 1
           fi
-          sha256sum cfbrowser-arm64-v8a.apk > cfbrowser-arm64-v8a.apk.sha256
+          grep -qx 'Verifies' apk-verify.log || {
+            echo "::error::apksigner 未确认 APK 校验通过"
+            exit 1
+          }
+          sha256sum "$APK" > "$APK.sha256"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
