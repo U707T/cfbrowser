@@ -3,13 +3,18 @@ import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:ai_model_manager/ai_model_manager.dart'
     show SwipeActionCell, SwipeAction, SwipeActionScope;
+
 import '../models/web_history_item.dart';
+import '../services/browser/browser_url.dart';
+import '../services/browser/browser_search_engine.dart';
 import '../providers/web_bookmark_provider.dart';
 import '../providers/web_history_provider.dart';
 import '../utils/time_utils.dart';
 import '../l10n/s.dart';
 import '../utils/dialog_utils.dart';
+
 import 'package:m3e_ui/m3e_ui.dart';
+
 import 'bookmark_list_page.dart';
 import 'webview_page.dart';
 import 'download_list_page.dart';
@@ -29,16 +34,12 @@ class MyBrowserPage extends ConsumerWidget {
     );
 
     return Scaffold(
-      appBar: AppBar(
-        title: Text(context.l10n.myBrowser_title),
-      ),
+      appBar: AppBar(title: Text(context.l10n.myBrowser_title)),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
           // 地址栏
-          _AddressBar(
-            onSubmit: (url) => _openUrl(context, url),
-          ),
+          _AddressBar(onSubmit: (url) => _openUrl(context, url)),
           const SizedBox(height: 24),
           // 功能入口
           SegmentedCardGroup(
@@ -50,8 +51,7 @@ class MyBrowserPage extends ConsumerWidget {
                 subtitle: context.l10n.myBrowser_bookmarkCount(bookmarkCount),
                 onTap: () => Navigator.push(
                   context,
-                  MaterialPageRoute(
-                      builder: (_) => const BookmarkListPage()),
+                  MaterialPageRoute(builder: (_) => const BookmarkListPage()),
                 ),
               ),
               _EntryTile(
@@ -61,8 +61,7 @@ class MyBrowserPage extends ConsumerWidget {
                 subtitle: context.l10n.myBrowser_historyDesc,
                 onTap: () => Navigator.push(
                   context,
-                  MaterialPageRoute(
-                      builder: (_) => const _WebHistoryPage()),
+                  MaterialPageRoute(builder: (_) => const WebHistoryPage()),
                 ),
               ),
               _EntryTile(
@@ -72,8 +71,7 @@ class MyBrowserPage extends ConsumerWidget {
                 subtitle: context.l10n.myBrowser_downloadsDesc,
                 onTap: () => Navigator.push(
                   context,
-                  MaterialPageRoute(
-                      builder: (_) => const DownloadListPage()),
+                  MaterialPageRoute(builder: (_) => const DownloadListPage()),
                 ),
               ),
             ],
@@ -84,11 +82,11 @@ class MyBrowserPage extends ConsumerWidget {
   }
 
   void _openUrl(BuildContext context, String input) {
-    var url = input.trim();
+    final url = BrowserUrl.normalize(
+      input,
+      template: BrowserSearchEngineService.instance.template,
+    );
     if (url.isEmpty) return;
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-      url = 'https://$url';
-    }
     WebViewPage.open(context, url);
   }
 }
@@ -128,12 +126,17 @@ class _AddressBarState extends State<_AddressBar> {
           onPressed: () => _submit(),
         ),
         filled: true,
-        fillColor: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+        fillColor: theme.colorScheme.surfaceContainerHighest.withValues(
+          alpha: 0.5,
+        ),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(28),
           borderSide: BorderSide.none,
         ),
-        contentPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 20,
+          vertical: 14,
+        ),
       ),
       onSubmitted: (_) => _submit(),
     );
@@ -218,19 +221,33 @@ class _EntryTile extends StatelessWidget {
 // 浏览历史页（二级页面）
 // ---------------------------------------------------------------------------
 
-class _WebHistoryPage extends ConsumerWidget {
-  const _WebHistoryPage();
+class WebHistoryPage extends ConsumerStatefulWidget {
+  const WebHistoryPage({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final history = ref.watch(webHistoryProvider);
+  ConsumerState<WebHistoryPage> createState() => _WebHistoryPageState();
+}
+
+class _WebHistoryPageState extends ConsumerState<WebHistoryPage> {
+  String _query = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final allHistory = ref.watch(webHistoryProvider);
+    final history = allHistory
+        .where(
+          (item) =>
+              item.url.toLowerCase().contains(_query) ||
+              item.title.toLowerCase().contains(_query),
+        )
+        .toList();
     final theme = Theme.of(context);
 
     return Scaffold(
       appBar: AppBar(
         title: Text(context.l10n.myBrowser_history),
         actions: [
-          if (history.isNotEmpty)
+          if (allHistory.isNotEmpty)
             IconButton(
               icon: const Icon(Symbols.delete_sweep_rounded),
               tooltip: context.l10n.myBrowser_clearHistory,
@@ -238,56 +255,86 @@ class _WebHistoryPage extends ConsumerWidget {
             ),
         ],
       ),
-      body: history.isEmpty
-          ? mojianEmptyState(context, Symbols.history_rounded, context.l10n.myBrowser_historyEmpty) ?? Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Symbols.history_rounded,
-                      size: 64,
-                      color: theme.colorScheme.onSurfaceVariant
-                          .withValues(alpha: 0.4)),
-                  const SizedBox(height: 16),
-                  Text(
-                    context.l10n.myBrowser_historyEmpty,
-                    style: theme.textTheme.bodyLarge?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+            child: TextField(
+              decoration: const InputDecoration(
+                hintText: '搜索历史标题或网址',
+                prefixIcon: Icon(Symbols.search_rounded),
+              ),
+              onChanged: (value) =>
+                  setState(() => _query = value.trim().toLowerCase()),
+            ),
+          ),
+          Expanded(
+            child: history.isEmpty
+                ? mojianEmptyState(
+                        context,
+                        Symbols.history_rounded,
+                        context.l10n.myBrowser_historyEmpty,
+                      ) ??
+                      Center(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Symbols.history_rounded,
+                              size: 64,
+                              color: theme.colorScheme.onSurfaceVariant
+                                  .withValues(alpha: 0.4),
+                            ),
+                            const SizedBox(height: 16),
+                            Text(
+                              context.l10n.myBrowser_historyEmpty,
+                              style: theme.textTheme.bodyLarge?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      )
+                : SwipeActionScope(
+                    child: ListView.builder(
+                      padding: const EdgeInsets.all(16),
+                      itemCount: history.length,
+                      itemBuilder: (context, index) {
+                        final item = history[index];
+                        return Padding(
+                          padding: EdgeInsets.only(
+                            bottom: index < history.length - 1 ? 12 : 0,
+                          ),
+                          child: SwipeActionCell(
+                            key: ValueKey(
+                              '${item.url}_${item.visitedAt.millisecondsSinceEpoch}',
+                            ),
+                            trailingActions: [
+                              SwipeAction(
+                                icon: Symbols.delete_rounded,
+                                color: Colors.red,
+                                label: S.current.myBrowser_delete,
+                                onPressed: () => ref
+                                    .read(webHistoryProvider.notifier)
+                                    .removeByUrl(item.url),
+                              ),
+                            ],
+                            child: _HistoryCard(
+                              item: item,
+                              onTap: () => WebViewPage.open(
+                                context,
+                                item.url,
+                                title: item.title,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
-                ],
-              ),
-            )
-          : SwipeActionScope(
-              child: ListView.builder(
-                padding: const EdgeInsets.all(16),
-                itemCount: history.length,
-                itemBuilder: (context, index) {
-                  final item = history[index];
-                  return Padding(
-                    padding: EdgeInsets.only(
-                        bottom: index < history.length - 1 ? 12 : 0),
-                    child: SwipeActionCell(
-                      key: ValueKey('${item.url}_${item.visitedAt.millisecondsSinceEpoch}'),
-                      trailingActions: [
-                        SwipeAction(
-                          icon: Symbols.delete_rounded,
-                          color: Colors.red,
-                          label: S.current.myBrowser_delete,
-                          onPressed: () => ref
-                              .read(webHistoryProvider.notifier)
-                              .removeByUrl(item.url),
-                        ),
-                      ],
-                      child: _HistoryCard(
-                        item: item,
-                        onTap: () => WebViewPage.open(context, item.url,
-                            title: item.title),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -308,7 +355,8 @@ class _WebHistoryPage extends ConsumerWidget {
               Navigator.pop(ctx);
             },
             style: FilledButton.styleFrom(
-                backgroundColor: Theme.of(ctx).colorScheme.error),
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+            ),
             child: Text(S.current.myBrowser_clearHistory),
           ),
         ],
@@ -355,8 +403,9 @@ class _HistoryCard extends StatelessWidget {
                 children: [
                   Text(
                     item.title.isNotEmpty ? item.title : item.url,
-                    style: theme.textTheme.titleSmall
-                        ?.copyWith(fontWeight: FontWeight.w500),
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w500,
+                    ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -367,7 +416,8 @@ class _HistoryCard extends StatelessWidget {
                         child: Text(
                           host.isNotEmpty ? host : item.url,
                           style: theme.textTheme.bodySmall?.copyWith(
-                              color: theme.colorScheme.onSurfaceVariant),
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -376,17 +426,20 @@ class _HistoryCard extends StatelessWidget {
                       Text(
                         TimeUtils.formatRelativeTime(item.visitedAt),
                         style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                            fontSize: 11),
+                          color: theme.colorScheme.onSurfaceVariant,
+                          fontSize: 11,
+                        ),
                       ),
                     ],
                   ),
                 ],
               ),
             ),
-            Icon(Symbols.chevron_right_rounded,
-                color: theme.colorScheme.outline.withValues(alpha: 0.4),
-                size: 20),
+            Icon(
+              Symbols.chevron_right_rounded,
+              color: theme.colorScheme.outline.withValues(alpha: 0.4),
+              size: 20,
+            ),
           ],
         ),
       ),

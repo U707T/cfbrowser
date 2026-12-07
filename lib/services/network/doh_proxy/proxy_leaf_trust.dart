@@ -96,17 +96,25 @@ class ProxyLeafTrust {
         debugPrint('[ProxyLeafTrust] 放行 $host 失败: $e');
       }
     }
-    NetworkLogger.log('[ProxyLeafTrust] 已预先放行 $ok/${targets.length} 个主机的代理叶子证书');
+    NetworkLogger.log(
+      '[ProxyLeafTrust] 已预先放行 $ok/${targets.length} 个主机的代理叶子证书',
+    );
   }
 
   /// 主文档证书出错时的判定：[der] 与代理为 [host] 签发的叶子完全相同才返回 true
   static bool isProxyLeaf(String host, Uint8List? der) {
-    if (!isApplicable || der == null || der.isEmpty) return false;
+    if (!isApplicable ||
+        der == null ||
+        der.isEmpty ||
+        !BrowserScopeService.instance.covers(host))
+      return false;
     final pem = DohProxyFfi.instance.mitmLeafPem(host.toLowerCase());
     if (pem == null) return false;
     final expected = pemToDer(pem);
     final same = expected != null && listEquals(expected, der);
-    NetworkLogger.log('[ProxyLeafTrust] $host 主文档证书出错，与代理叶子${same ? '一致，放行' : '不一致，拒绝'}');
+    NetworkLogger.log(
+      '[ProxyLeafTrust] $host 主文档证书出错，与代理叶子${same ? '一致，放行' : '不一致，拒绝'}',
+    );
     return same;
   }
 

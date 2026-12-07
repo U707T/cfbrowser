@@ -1,10 +1,11 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../models/browser_tab.dart';
+import 'browser_url.dart';
+import 'browser_storage_recovery.dart';
 
 /// 全局标签页状态。
 ///
@@ -36,6 +37,7 @@ class BrowserTabsService {
   final ValueNotifier<String?> activeTabId = ValueNotifier<String?>(null);
 
   SharedPreferences? _prefs;
+  final _writer = BrowserStorageWriter();
   int _idSequence = 0;
 
   /// 最近关闭的标签（栈顶最新），只在内存里，供「重新打开」使用。
@@ -51,29 +53,47 @@ class BrowserTabsService {
   Future<void> initialize(SharedPreferences prefs) async {
     if (_prefs != null) return;
     _prefs = prefs;
-    final raw = prefs.getString(_tabsKey);
+    final raw = readBrowserStorage(prefs, _tabsKey);
     if (raw != null && raw.isNotEmpty) {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is List) {
           final restored = <BrowserTab>[];
+          final ids = <String>{};
           for (final item in decoded) {
-            if (item is! Map) continue;
-            final tab = BrowserTab.fromJson(
-              item.map((key, value) => MapEntry(key.toString(), value)),
-            );
-            if (tab.id.isEmpty || tab.isPrivate) continue;
-            restored.add(tab);
+            if (item is! Map) {
+              preserveBrowserStorage(prefs, _tabsKey, raw);
+              continue;
+            }
+            try {
+              final tab = BrowserTab.fromJson(
+                item.map((key, value) => MapEntry(key.toString(), value)),
+              );
+              if (tab.isPrivate) continue;
+              if (tab.id.isEmpty ||
+                  (tab.url.isNotEmpty && !BrowserUrl.isWebUrl(tab.url))) {
+                preserveBrowserStorage(prefs, _tabsKey, raw);
+                continue;
+              }
+              if (!ids.add(tab.id)) continue;
+              restored.add(tab);
+              if (restored.length >= maxTabs) break;
+            } catch (_) {
+              preserveBrowserStorage(prefs, _tabsKey, raw);
+            }
           }
           if (restored.isNotEmpty) {
             tabs.value = List<BrowserTab>.unmodifiable(restored);
           }
+        } else {
+          preserveBrowserStorage(prefs, _tabsKey, raw);
         }
       } catch (e) {
+        preserveBrowserStorage(prefs, _tabsKey, raw);
         debugPrint('[BrowserTabs] 恢复标签页失败: $e');
       }
     }
-    final storedActive = prefs.getString(_activeKey);
+    final storedActive = readBrowserStorage(prefs, _activeKey);
     final active = storedActive == null ? null : byId(storedActive);
     activeTabId.value =
         active?.id ?? (tabs.value.isEmpty ? null : tabs.value.first.id);
@@ -98,6 +118,7 @@ class BrowserTabsService {
     String url = '',
     String title = '',
     bool isPrivate = false,
+    bool activate = true,
     bool desktopMode = false,
     double scrollY = 0,
   }) {
@@ -123,10 +144,11 @@ class BrowserTabsService {
         orElse: () => list.first,
       );
       list.remove(victim);
+      _rememberClosed(victim);
     }
     list.add(tab);
     _emit(list);
-    activeTabId.value = tab.id;
+    if (activate || activeTabId.value == null) activeTabId.value = tab.id;
     _persist();
     return tab;
   }
@@ -432,19 +454,15 @@ class BrowserTabsService {
     final prefs = _prefs;
     if (prefs == null) return;
     final persisted = tabs.value.where((tab) => !tab.isPrivate).toList();
-    unawaited(
-      prefs.setString(
-        _tabsKey,
-        jsonEncode(persisted.map((tab) => tab.toJson()).toList()),
-      ),
-    );
+    final json = jsonEncode(persisted.map((tab) => tab.toJson()).toList());
     final active = activeTabId.value;
     final activeTab = active == null ? null : byId(active);
-    if (activeTab == null || activeTab.isPrivate) {
-      unawaited(prefs.remove(_activeKey));
-    } else {
-      unawaited(prefs.setString(_activeKey, activeTab.id));
-    }
+    _writer.enqueue(() async {
+      if (!await prefs.setString(_tabsKey, json)) return false;
+      return activeTab == null || activeTab.isPrivate
+          ? prefs.remove(_activeKey)
+          : prefs.setString(_activeKey, activeTab.id);
+    });
   }
 
   String _nextId() {
@@ -454,7 +472,6 @@ class BrowserTabsService {
   }
 
   static bool _isWebUrl(String url) {
-    final uri = Uri.tryParse(url);
-    return uri != null && (uri.scheme == 'http' || uri.scheme == 'https');
+    return BrowserUrl.isWebUrl(url);
   }
 }

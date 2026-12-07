@@ -71,20 +71,20 @@ class SiteAccelerationToggle {
       return SiteAccelerationPlan.invalid('无法识别站点域名');
     }
 
-    String? coveredEntry;
+    final coveredEntries = <String>[];
     for (final scope in currentHosts) {
       final normalizedScope = scope.trim().toLowerCase();
       if (normalizedScope.isEmpty) continue;
       if (host == normalizedScope || host.endsWith('.$normalizedScope')) {
-        coveredEntry = scope;
-        break;
+        coveredEntries.add(scope);
       }
     }
 
-    if (coveredEntry != null) {
+    if (coveredEntries.isNotEmpty) {
+      final coveredEntry = coveredEntries.join('、');
       final nextHosts = <String>[
         for (final scope in currentHosts)
-          if (scope != coveredEntry) scope,
+          if (!coveredEntries.contains(scope)) scope,
       ];
       // 清空范围会被服务回落成默认值（空范围 = 全部 MITM，更激进）。
       // 若默认范围仍覆盖当前站点，这次「停止加速」会名不副实，直接拒绝并
@@ -96,13 +96,13 @@ class SiteAccelerationToggle {
               host.endsWith('.${scope.trim().toLowerCase()}'),
         );
         if (coveredByDefault) {
-          return SiteAccelerationPlan.invalid(
-            '默认加速范围不能在这里清空，请到「加速范围」页面调整',
-          );
+          return SiteAccelerationPlan.invalid('默认加速范围不能在这里清空，请到「加速范围」页面调整');
         }
       }
       // 移除父域条目会同时停用其它子域：必须说清楚。
-      final broader = coveredEntry.trim().toLowerCase() != host;
+      final broader = coveredEntries.any(
+        (scope) => scope.trim().toLowerCase() != host,
+      );
       return SiteAccelerationPlan(
         host: host,
         enabledAfter: false,

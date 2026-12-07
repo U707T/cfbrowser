@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:cfbrowser/services/deep_link_service.dart';
+import 'package:cfbrowser/pages/webview_page.dart';
 
 class _RecordingNavigatorObserver extends NavigatorObserver {
   final pushedRoutes = <Route<dynamic>>[];
@@ -14,14 +15,23 @@ class _RecordingNavigatorObserver extends NavigatorObserver {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  late DeepLinkService service;
+  var forumPreparations = 0;
+
+  setUp(() {
+    forumPreparations = 0;
+    service = DeepLinkService.forTesting(
+      prepareForumNetwork: () async {
+        forumPreparations++;
+      },
+    );
+  });
 
   tearDown(() {
-    DeepLinkService.instance.dispose();
+    service.dispose();
   });
 
   test('canHandleUri 只接受受支持的 scheme 和 host', () {
-    final service = DeepLinkService.instance;
-
     expect(service.canHandleUri(Uri.parse('https://linux.do/t/123')), isTrue);
     expect(
       service.canHandleUri(Uri.parse('https://www.linux.do/t/123')),
@@ -38,7 +48,7 @@ void main() {
     );
     expect(
       service.canHandleUri(Uri.parse('https://example.com/t/123')),
-      isFalse,
+      isTrue,
     );
     expect(service.canHandleUri(Uri.parse('ftp://linux.do/t/123')), isFalse);
   });
@@ -52,7 +62,7 @@ void main() {
         'discourse://auth_redirect?payload=abc',
         'fluxdo://topic/2',
       ]),
-      Uri.parse('discourse://auth_redirect?payload=abc'),
+      Uri.parse('https://example.com/t/1'),
     );
     expect(
       DeepLinkService.linkFromLaunchArgs(const ['fluxdo://topic/2']),
@@ -65,11 +75,13 @@ void main() {
     );
   });
 
-  testWidgets('handleUri 不接管非 linux.do 的话题路径', (tester) async {
+  testWidgets('第三方话题路径打开普通网页，不误入论坛详情', (tester) async {
     BuildContext? capturedContext;
+    final observer = _RecordingNavigatorObserver();
 
     await tester.pumpWidget(
       MaterialApp(
+        navigatorObservers: [observer],
         home: Builder(
           builder: (context) {
             capturedContext = context;
@@ -80,11 +92,15 @@ void main() {
     );
 
     final context = capturedContext!;
-    DeepLinkService.instance.updateContext(context);
-    DeepLinkService.instance.handleUri(Uri.parse('https://example.com/t/123'));
-    await tester.pump();
-
-    expect(Navigator.of(context).canPop(), isFalse);
+    service.updateContext(context);
+    service.handleUri(Uri.parse('https://example.com/t/123'));
+    final route = observer.pushedRoutes.last as MaterialPageRoute;
+    final page = route.builder(context);
+    expect(page, isA<WebViewPage>());
+    expect((page as WebViewPage).url, 'https://example.com/t/123');
+    expect(forumPreparations, 0);
+    Navigator.of(context).pop();
+    await tester.pumpAndSettle();
   });
 
   testWidgets('handleUri 支持 fluxdo 话题链接', (tester) async {
@@ -105,10 +121,11 @@ void main() {
 
     final context = capturedContext!;
     observer.pushedRoutes.clear();
-    DeepLinkService.instance.updateContext(context);
-    DeepLinkService.instance.handleUri(Uri.parse('fluxdo://topic/123/5'));
+    service.updateContext(context);
+    service.handleUri(Uri.parse('fluxdo://topic/123/5'));
 
     expect(observer.pushedRoutes, hasLength(1));
+    expect(forumPreparations, 1);
     expect(Navigator.of(context).canPop(), isTrue);
 
     Navigator.of(context).pop();
@@ -133,10 +150,11 @@ void main() {
 
     final context = capturedContext!;
     observer.pushedRoutes.clear();
-    DeepLinkService.instance.updateContext(context);
-    DeepLinkService.instance.handleUri(Uri.parse('fluxdo://user/alice'));
+    service.updateContext(context);
+    service.handleUri(Uri.parse('fluxdo://user/alice'));
 
     expect(observer.pushedRoutes, hasLength(1));
+    expect(forumPreparations, 1);
     expect(Navigator.of(context).canPop(), isTrue);
 
     Navigator.of(context).pop();
@@ -161,10 +179,11 @@ void main() {
 
     final context = capturedContext!;
     observer.pushedRoutes.clear();
-    DeepLinkService.instance.updateContext(context);
-    DeepLinkService.instance.handleUri(Uri.parse('fluxdo://Topic/123'));
+    service.updateContext(context);
+    service.handleUri(Uri.parse('fluxdo://Topic/123'));
 
     expect(observer.pushedRoutes, hasLength(1));
+    expect(forumPreparations, 1);
     expect(Navigator.of(context).canPop(), isTrue);
 
     Navigator.of(context).pop();

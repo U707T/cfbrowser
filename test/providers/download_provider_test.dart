@@ -61,6 +61,12 @@ void main() {
       ]);
 
       expect(notifier.state.single.id, 'good');
+      await Future<void>.delayed(Duration.zero);
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getString('download_items_corrupt_backup'),
+        prefs.getString('download_items'),
+      );
     });
 
     test('整表 JSON 损坏：先备份原始串再当空表，避免被空表覆盖（🔵2）', () async {
@@ -151,7 +157,7 @@ void main() {
       expect(fileB.existsSync(), isTrue);
     });
 
-    test('命中 id 时只删自己的记录与文件', () async {
+    test('移除记录保留本地文件', () async {
       final fileA = File(p.join(dir.path, 'a.pdf'))..writeAsStringSync('a');
       final fileB = File(p.join(dir.path, 'b.pdf'))..writeAsStringSync('b');
       final notifier = await _notifierWith([
@@ -162,8 +168,22 @@ void main() {
       notifier.removeById('a');
 
       expect(notifier.state.single.id, 'b');
-      expect(fileA.existsSync(), isFalse);
+      expect(fileA.existsSync(), isTrue);
       expect(fileB.existsSync(), isTrue);
+    });
+    test('清记录保留文件，显式删除只影响指定文件', () async {
+      final a = File(p.join(dir.path, 'a.pdf'))..writeAsStringSync('a');
+      final b = File(p.join(dir.path, 'b.pdf'))..writeAsStringSync('b');
+      final notifier = await _notifierWith([
+        _itemJson(id: 'a', savePath: a.path),
+        _itemJson(id: 'b', savePath: b.path),
+      ]);
+      await notifier.deleteFileAndRecord('a');
+      expect(a.existsSync(), isFalse);
+      expect(b.existsSync(), isTrue);
+      notifier.clearCompleted();
+      expect(notifier.state, isEmpty);
+      expect(b.existsSync(), isTrue);
     });
   });
 }

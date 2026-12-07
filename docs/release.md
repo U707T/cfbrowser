@@ -1,5 +1,9 @@
 # 发版与 iOS IPA
 
+> 本文件含上游多平台说明；cfbrowser 当前正式附件仅为 Android arm64 APK 和同名 `.sha256`。
+> `.github/workflows/ci.yml` 在推送 `main` 时验证和构建，在推送 `v<版本>` 标签时发布。
+> 标签必须与 `pubspec.yaml` 对齐，并包含 `highlights/v<版本>.md`。发布成功需核对 CI、构建 SHA、标签、Release 状态和附件。
+
 ## 版本亮点(stable 发版前)
 
 stable 版本的发布日志正文取自 `highlights/v<版本>.md`(用户视角亮点),GitHub Release 会把全量

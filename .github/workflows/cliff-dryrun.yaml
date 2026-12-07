@@ -8,6 +8,9 @@ on:
         required: true
         default: 'v0.2.15'
 
+env:
+  TAG: ${{ inputs.tag }}
+
 jobs:
   dryrun:
     runs-on: ubuntu-latest
@@ -23,7 +26,7 @@ jobs:
           tool: git-cliff
 
       - name: Checkout target tag
-        run: git checkout ${{ inputs.tag }}
+        run: git checkout --detach "refs/tags/$TAG"
 
       - name: Mode 1 - Full CHANGELOG.md (beta folded into stable)
         env:
@@ -43,7 +46,6 @@ jobs:
           echo "Mode 2a: Release notes - beta 模拟（--current，不带 ignore-tags）"
           echo "用途：beta 发版时，每个 beta 只显示自己相对上一个 tag 的增量"
           echo "============================================================"
-          TAG="${{ inputs.tag }}"
           PREV=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
           if [ -n "$PREV" ]; then RANGE="${PREV}..${TAG}"; else RANGE="$TAG"; fi
           echo "范围 = $RANGE"
@@ -57,7 +59,6 @@ jobs:
           echo "Mode 2b: Release notes - stable 模拟（--current + ignore beta/rc/alpha）"
           echo "用途：stable 发版时，把整个 beta 周期内的 commit 全合并进来"
           echo "============================================================"
-          TAG="${{ inputs.tag }}"
           PREV=$(git describe --tags --abbrev=0 --exclude='*-*' "${TAG}^" 2>/dev/null || true)
           if [ -n "$PREV" ]; then RANGE="${PREV}..${TAG}"; else RANGE="$TAG"; fi
           echo "范围 = $RANGE"

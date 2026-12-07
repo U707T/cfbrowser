@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../../models/browser_tab.dart';
 import '../../services/browser/browser_tabs_service.dart';
+import '../../services/browser/browser_privacy.dart';
 
 /// 打开标签页管理面板。
 ///
@@ -58,7 +59,9 @@ class _BrowserTabsSheet extends StatelessWidget {
                 children: [
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 0, 8, 4),
-                    child: Row(
+                    child: Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 4,
                       children: [
                         Icon(Symbols.tab_rounded, size: 20),
                         const SizedBox(width: 8),
@@ -66,7 +69,6 @@ class _BrowserTabsSheet extends StatelessWidget {
                           '标签页（${tabs.length}）',
                           style: theme.textTheme.titleMedium,
                         ),
-                        const Spacer(),
                         ValueListenableBuilder<int>(
                           valueListenable: service.recentlyClosedCount,
                           builder: (context, count, _) {
@@ -97,7 +99,7 @@ class _BrowserTabsSheet extends StatelessWidget {
                             Symbols.visibility_off_rounded,
                             size: 18,
                           ),
-                          label: const Text('无痕'),
+                          label: Text(BrowserPrivacy.shortLabel),
                         ),
                       ],
                     ),
@@ -169,7 +171,7 @@ class _BrowserTabsSheet extends StatelessWidget {
                                 ),
                                 onTap: () {
                                   Navigator.pop(context);
-                                  if (!selected) onSelect(tab);
+                                  onSelect(tab);
                                 },
                               );
                             },

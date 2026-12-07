@@ -203,14 +203,22 @@ void main() {
         () => Directory.systemTemp.createTemp('composer-upload-'),
       );
       final image = File('${directory!.path}/空标题.png');
-      await tester.runAsync(
-        () => image.writeAsBytes(
-          base64Decode(
-            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=',
-          ),
-        ),
+      final previews = <ImageProvider>[
+        FileImage(image),
+        ResizeImage(FileImage(image), width: 96, height: 96),
+        ResizeImage(FileImage(image), width: 192, height: 192),
+      ];
+      final imageBytes = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
       );
-      addTearDown(() => directory.delete(recursive: true));
+      await tester.runAsync(() => image.writeAsBytes(imageBytes));
+      addTearDown(() async {
+        // FileImage 的解码缓存可能持有 Windows 文件映射，先释放缓存。
+        for (final provider in previews) {
+          await provider.evict();
+        }
+        await directory.delete(recursive: true);
+      });
       const picker = MethodChannel('plugins.flutter.io/image_picker');
       var picked = 0;
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(picker, (
@@ -245,6 +253,20 @@ void main() {
       final title = find.byType(TextFormField).first;
       expect(tester.widget<TextFormField>(title).controller!.text, isEmpty);
       final before = tester.getTopLeft(title).dy;
+      // 上传仍读取真实文件；预览从同一份字节解码，避免 Windows 引擎
+      // 的文件映射延迟释放干扰测试目录清理。本用例验证上传与排版。
+      await tester.runAsync(() async {
+        for (final provider in previews) {
+          final key = await provider.obtainKey(ImageConfiguration.empty);
+          final decoded = await decodeImageFromList(imageBytes);
+          tester.binding.imageCache.putIfAbsent(
+            key,
+            () => OneFrameImageStreamCompleter(
+              Future.value(ImageInfo(image: decoded)),
+            ),
+          );
+        }
+      });
       await tester.tap(find.byTooltip('上传图片').first);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));

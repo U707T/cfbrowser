@@ -965,6 +965,10 @@ class NetworkSettingsService {
         if (_lastStartFailed) {
           _setStartFailed(false);
         }
+      } catch (e) {
+        _setStartFailed(true);
+        _setPendingStart(false);
+        debugPrint('[DOH] 停止代理失败: $e');
       } finally {
         _applyDepth--;
         if (_applyDepth == 0) {
@@ -1247,7 +1251,7 @@ class NetworkSettingsService {
   Future<GatewayStandbyResult> leaveStandby() {
     final existing = _standbyExit;
     if (existing != null) return existing;
-    if (!_standby) {
+    if (!_standby && !_lastStartFailed) {
       // 已经结束过待命：别把「上次启动失败」永久算到后续调用头上，
       // 但当前确实没在跑时如实给出 failed / notRequired。
       return Future<GatewayStandbyResult>.value(
@@ -1300,6 +1304,7 @@ class NetworkSettingsService {
       result = GatewayStandbyResult.failed;
       debugPrint('[DOH] 结束待命启动代理失败: $e');
     } finally {
+      if (result == GatewayStandbyResult.failed) _standby = true;
       _standbyExit = null;
     }
     return result;
@@ -1621,7 +1626,9 @@ class NetworkSettingsService {
       await prefs.setString(_accelNodesKey, envelope);
     }
     final nodes = update.nodes;
-    if (nodes != null && nodes.isNotEmpty && _nodeStore.loadPayloadJson(nodes)) {
+    if (nodes != null &&
+        nodes.isNotEmpty &&
+        _nodeStore.loadPayloadJson(nodes)) {
       debugPrint(
         '[DOH] 加速节点列表已更新 serial=${_nodeStore.serial} '
         'hosts=${_nodeStore.hosts.join(", ")}',
@@ -1862,9 +1869,8 @@ class NetworkSettingsService {
       if (hostOrder != 0) {
         return hostOrder;
       }
-      return _dnsCacheRecordKindOrder(
-        a.kind,
-      ).compareTo(_dnsCacheRecordKindOrder(b.kind));
+      return _dnsCacheRecordKindOrder(a.kind)
+          .compareTo(_dnsCacheRecordKindOrder(b.kind));
     });
     return records;
   }
@@ -2376,6 +2382,7 @@ String? accelRoutesUrlFor(String dohUrl) {
     path: accelRoutesPath,
   ).toString();
 }
+
 const int _accelSubdomainLength = 12;
 const String _accelSubdomainAlphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
 const List<String> accelDohBootstrapIps = [

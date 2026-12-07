@@ -53,6 +53,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
                 <data android:scheme="fluxdo-launch" />
             </intent-filter>
+            <!-- 通用浏览器入口：允许系统“打开方式”和默认浏览器选择。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
             <!-- Deep Links for linux.do - 话题链接 -->
             <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:cfbrowser/services/browser/browser_quick_links_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -17,12 +19,29 @@ void main() {
 
   tearDown(() => service.resetForTest());
 
+  test('单条损坏保留原文并继续恢复有效快捷入口', () async {
+    final raw = jsonEncode([
+      '损坏的快捷入口',
+      {'id': 'valid', 'url': 'javascript:void(0)'},
+      {'id': 'valid', 'url': 'https://example.com', 'title': '示例'},
+    ]);
+    await init({'browser_quick_links_v1': raw});
+    await Future<void>.delayed(Duration.zero);
+    final prefs = await SharedPreferences.getInstance();
+    expect(service.links.value.single.url, 'https://example.com');
+    expect(prefs.getString('browser_quick_links_v1_corrupt_backup'), raw);
+  });
+
   test('首次启动给默认快捷访问', () async {
     await init();
     expect(service.links.value.length, 3);
     expect(
       service.links.value.map((item) => item.url),
-      containsAll(<String>['https://linux.do', 'https://www.bing.com', 'https://github.com']),
+      containsAll(<String>[
+        'https://linux.do',
+        'https://www.bing.com',
+        'https://github.com',
+      ]),
     );
   });
 
@@ -35,11 +54,15 @@ void main() {
 
     service.add(url: 'https://example.com', title: '新名字');
     expect(
-      service.links.value.where((item) => item.url == 'https://example.com').length,
+      service.links.value
+          .where((item) => item.url == 'https://example.com')
+          .length,
       1,
     );
     expect(
-      service.links.value.firstWhere((item) => item.url == 'https://example.com').title,
+      service.links.value
+          .firstWhere((item) => item.url == 'https://example.com')
+          .title,
       '新名字',
     );
   });

@@ -98,34 +98,35 @@ class WebViewSettings {
   /// Gateway 模式下 WebView 的 SSL 信任回调
   ///
   /// 代理做 MITM 时会用自签 CA 签发证书，WKWebView/WebView 不信任它。
-  /// 仅在本地代理网关模式运行时放行，其他情况走系统默认验证。
+  /// 桌面仅精确匹配代理叶子；Android 拒绝系统校验未通过的证书。
   static Future<ServerTrustAuthResponse?> handleServerTrustAuthRequest(
     URLAuthenticationChallenge challenge,
   ) async {
-    // 桌面（Linux WPE / Windows WebView2）：只放行代理为该主机签发的那张叶子证书，
-    // 其余证书错误照常拒绝（Windows 正常已由 spki-list 信任设备 CA，走到这里是例外）
-    if (ProxyLeafTrust.isApplicable) {
-      final host = challenge.protectionSpace.host;
-      final der =
-          challenge.protectionSpace.sslCertificate?.x509Certificate?.encoded;
-      final trusted =
-          NetworkSettingsService.instance.relaysWebViewThroughGateway &&
-          ProxyLeafTrust.isProxyLeaf(host, der);
-      return ServerTrustAuthResponse(
-        action: trusted
-            ? ServerTrustAuthResponseAction.PROCEED
-            : ServerTrustAuthResponseAction.CANCEL,
-      );
-    }
-    // Android/macOS: 网关中转内置网页（MITM）时放行代理 CA 证书（含 VPN 让路时只为
-    // 浏览器指纹起的网关）。iOS: 使用隧道模式（非 MITM），不会触发代理 CA 信任问题。
-    if (NetworkSettingsService.instance.relaysWebViewThroughGateway) {
-      return ServerTrustAuthResponse(
-        action: ServerTrustAuthResponseAction.PROCEED,
-      );
-    }
-    return null;
+    final desktop = ProxyLeafTrust.isApplicable;
+    final gateway = NetworkSettingsService.instance.relaysWebViewThroughGateway;
+    final host = challenge.protectionSpace.host;
+    final der =
+        challenge.protectionSpace.sslCertificate?.x509Certificate?.encoded;
+    return ServerTrustAuthResponse(
+      action: serverTrustAction(
+        desktop: desktop,
+        gatewayRunning: gateway,
+        matchesProxyLeaf:
+            desktop && gateway && ProxyLeafTrust.isProxyLeaf(host, der),
+      ),
+    );
   }
+
+  /// Android 已配置系统/用户/内置 CA，不能放行剩余证书错误。
+  /// 桌面只允许正在运行的网关精确签发的叶子。
+  @visibleForTesting
+  static ServerTrustAuthResponseAction serverTrustAction({
+    required bool desktop,
+    required bool gatewayRunning,
+    required bool matchesProxyLeaf,
+  }) => desktop && gatewayRunning && matchesProxyLeaf
+      ? ServerTrustAuthResponseAction.PROCEED
+      : ServerTrustAuthResponseAction.CANCEL;
 
   /// Headless WebView 配置（后台同步用，轻量）
   /// 用于 CsrfTokenService、WebViewHttpAdapter、会话 bootstrap 等

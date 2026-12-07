@@ -38,12 +38,14 @@ class DataBackupService {
     'cdk_user_info',
     'ldc_user_info',
     'update_', // update_cache / update_cache_time / update_etag
+    'cfbrowser_update_',
     'sticker_market_', // 贴纸市场缓存(真配置 base_url 在下面精确回捞)
     'bookmark_last_full_sync_',
     'blob_image_cache_last_sweep',
     // ── 会话 / 凭证(跨设备无效或有害)──
     'linux_do_', // csrf_token / username
     'cookie_',
+    '__secure_fallback__', // 安全存储迁移失败时残留的旧凭据，不能当普通设置导出
     'auth_passive_logout_history',
     'bg_shared_session_key',
     'one_time_password',
@@ -54,6 +56,8 @@ class DataBackupService {
     'cert_use_per_device',
     'doh_select_state', // 本地优选的赢家 / ECH 钥匙(按当前网络测出来的,换机无意义)
     'window_', // 桌面端窗口几何(legacy keys)
+    'download_items', // 含本机绝对文件路径，跨设备恢复会指向错误文件
+    'download_segmented_', // 下载进行中/冷却状态不随备份迁移
     // ── 一次性 UI 标记(新设备应重新引导)──
     'onboarding_completed',
     'crashlytics_notice_shown',
@@ -69,6 +73,7 @@ class DataBackupService {
 
   /// 判断 key 是否应该被备份(导出与导入同一套规则)。
   static bool _shouldBackup(String key) {
+    if (key.contains('_corrupt_')) return false;
     if (_includeExactKeys.contains(key)) return true;
     // 迁移完成标记:动态从 MigrationService 派生,不抄常量
     if (MigrationService.migrationKeys.contains(key)) return false;
@@ -189,31 +194,82 @@ class DataBackupService {
     final entries = _validateDataEntries(data);
     final apiKeys = _validateApiKeys(backup['apiKeys']);
 
-    // 阶段 2：写入 SharedPreferences。
-    for (final entry in entries) {
-      final key = entry.key;
-      final value = entry.value;
-      switch (entry.type) {
-        case 'bool':
-          await prefs.setBool(key, value as bool);
-        case 'int':
-          await prefs.setInt(key, value as int);
-        case 'double':
-          await prefs.setDouble(key, (value as num).toDouble());
-        case 'String':
-          await prefs.setString(key, value as String);
-        case 'StringList':
-          await prefs.setStringList(key, (value as List<dynamic>).cast<String>());
+    // 写入失败时恢复旧值；包括 setX 返回 false 的情况。
+    final previous = {
+      for (final entry in entries) entry.key: prefs.get(entry.key),
+    };
+    final oldApiKeys = <String, String?>{};
+    for (final id in apiKeys.keys) {
+      oldApiKeys[id] = await _secureStorage.read(key: '$_apiKeyPrefix$id');
+    }
+    final attempted = <String>[];
+    final attemptedKeys = <String>[];
+    try {
+      for (final entry in entries) {
+        attempted.add(entry.key);
+        await _writePreference(
+          prefs,
+          entry.key,
+          entry.type == 'double'
+              ? (entry.value as num).toDouble()
+              : entry.value,
+        );
       }
+      for (final entry in apiKeys.entries) {
+        attemptedKeys.add(entry.key);
+        await _secureStorage.write(
+          key: '$_apiKeyPrefix${entry.key}',
+          value: entry.value,
+        );
+      }
+    } catch (_) {
+      var restored = true;
+      for (final id in attemptedKeys.reversed) {
+        try {
+          final value = oldApiKeys[id];
+          if (value == null) {
+            await _secureStorage.delete(key: '$_apiKeyPrefix$id');
+          } else {
+            await _secureStorage.write(key: '$_apiKeyPrefix$id', value: value);
+          }
+        } catch (_) {
+          restored = false;
+        }
+      }
+      for (final key in attempted.reversed) {
+        try {
+          await _writePreference(prefs, key, previous[key]);
+        } catch (_) {
+          restored = false;
+        }
+      }
+      throw StateError(restored ? '导入失败，已恢复原有设置' : '导入失败，部分设置未能恢复，请保留备份并重试');
     }
+  }
 
-    // 导入 API Key 到 SecureStorage
-    for (final entry in apiKeys.entries) {
-      await _secureStorage.write(
-        key: '$_apiKeyPrefix${entry.key}',
-        value: entry.value,
-      );
+  static Future<void> _writePreference(
+    SharedPreferences prefs,
+    String key,
+    Object? value,
+  ) async {
+    final bool saved;
+    switch (value) {
+      case null:
+        saved = await prefs.remove(key);
+      case bool value:
+        saved = await prefs.setBool(key, value);
+      case int value:
+        saved = await prefs.setInt(key, value);
+      case double value:
+        saved = await prefs.setDouble(key, value);
+      case String value:
+        saved = await prefs.setString(key, value);
+      case List value:
+        saved = await prefs.setStringList(key, value.cast<String>());
+      default:
+        throw FormatException('无法写入备份中的设置类型');
     }
+    if (!saved) throw StateError('设置写入失败');
   }
 
   /// 校验并转换 prefs 数据段；返回可直接写入的条目（未知类型沿用旧行为跳过）。

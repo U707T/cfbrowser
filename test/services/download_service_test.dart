@@ -154,36 +154,32 @@ void main() {
       );
     });
 
-    test(
-      '提交时不会跟随被替换的目标符号链接',
-      () async {
-        final outsideFile = File(
-          p.join(downloadDirectory.parent.path, 'fluxdo-outside-target.txt'),
-        )..writeAsStringSync('outside');
-        addTearDown(() {
-          if (outsideFile.existsSync()) outsideFile.deleteSync();
-        });
-        final reservation = DownloadService.reserveAvailableDownload(
-          directory: downloadDirectory,
-          fileName: 'report.pdf',
-        );
-        addTearDown(reservation.release);
-        File(reservation.temporaryPath).writeAsStringSync('downloaded');
+    test('提交时不会跟随被替换的目标符号链接', () async {
+      final outsideFile = File(
+        p.join(downloadDirectory.parent.path, 'fluxdo-outside-target.txt'),
+      )..writeAsStringSync('outside');
+      addTearDown(() {
+        if (outsideFile.existsSync()) outsideFile.deleteSync();
+      });
+      final reservation = DownloadService.reserveAvailableDownload(
+        directory: downloadDirectory,
+        fileName: 'report.pdf',
+      );
+      addTearDown(reservation.release);
+      File(reservation.temporaryPath).writeAsStringSync('downloaded');
 
-        File(reservation.savePath).deleteSync();
-        Link(reservation.savePath).createSync(outsideFile.path);
+      File(reservation.savePath).deleteSync();
+      Link(reservation.savePath).createSync(outsideFile.path);
 
-        await reservation.commit();
+      await reservation.commit();
 
-        expect(outsideFile.readAsStringSync(), 'outside');
-        expect(File(reservation.savePath).readAsStringSync(), 'downloaded');
-        expect(
-          FileSystemEntity.typeSync(reservation.savePath, followLinks: false),
-          FileSystemEntityType.file,
-        );
-      },
-      skip: Platform.isWindows ? 'Windows 创建符号链接通常需要额外权限' : false,
-    );
+      expect(outsideFile.readAsStringSync(), 'outside');
+      expect(File(reservation.savePath).readAsStringSync(), 'downloaded');
+      expect(
+        FileSystemEntity.typeSync(reservation.savePath, followLinks: false),
+        FileSystemEntityType.file,
+      );
+    }, skip: Platform.isWindows ? 'Windows 创建符号链接通常需要额外权限' : false);
 
     test('释放预留会清理占位文件和临时文件', () async {
       final reservation = DownloadService.reserveAvailableDownload(
@@ -237,14 +233,17 @@ void main() {
 
     test('只删本 App 的 .part 与内容为占位 marker 的文件，保留用户文件', () async {
       final temporary = File(
-        p.join(downloadDirectory.path, '.fluxdo-download-abc.part'),
+        p.join(
+          downloadDirectory.path,
+          '.fluxdo-download-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.part',
+        ),
       )..writeAsStringSync('partial bytes');
-      final placeholder = File(
-        p.join(downloadDirectory.path, 'report.pdf'),
-      )..writeAsStringSync('fluxdo-reservation-deadbeef');
-      final userFile = File(
-        p.join(downloadDirectory.path, 'keep.pdf'),
-      )..writeAsStringSync('real content');
+      final placeholder = File(p.join(downloadDirectory.path, 'report.pdf'))
+        ..writeAsStringSync(
+          'fluxdo-reservation-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        );
+      final userFile = File(p.join(downloadDirectory.path, 'keep.pdf'))
+        ..writeAsStringSync('real content');
       final foreignPart = File(
         p.join(downloadDirectory.path, 'other-program.part'),
       )..writeAsStringSync('x');
@@ -259,6 +258,30 @@ void main() {
       // 内容不像占位文件的同名普通文件、以及别的程序的 .part 都不能删。
       expect(userFile.existsSync(), isTrue);
       expect(foreignPart.existsSync(), isTrue);
+    });
+
+    test('启动清理跳过当前进程正在下载的预留文件', () async {
+      final active = DownloadService.reserveAvailableDownload(
+        directory: downloadDirectory,
+        fileName: 'active.pdf',
+      );
+      addTearDown(active.release);
+      expect(
+        await DownloadService.sweepStaleDownloadFilesIn(downloadDirectory),
+        0,
+      );
+      expect(File(active.savePath).existsSync(), isTrue);
+      expect(File(active.temporaryPath).existsSync(), isTrue);
+    });
+
+    test('仅有相同前缀的用户文件不会被当成占位文件删除', () async {
+      final user = File(p.join(downloadDirectory.path, 'note.txt'))
+        ..writeAsStringSync('fluxdo-reservation-this is a note');
+      expect(
+        await DownloadService.sweepStaleDownloadFilesIn(downloadDirectory),
+        0,
+      );
+      expect(user.existsSync(), isTrue);
     });
 
     test('占位文件只按内容判断，不按文件名删除', () async {

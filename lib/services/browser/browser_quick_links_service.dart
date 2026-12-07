@@ -1,10 +1,10 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'browser_url.dart';
+import 'browser_storage_recovery.dart';
 
 /// 浏览器首页的快捷访问项（Via 风格）。
 @immutable
@@ -62,8 +62,7 @@ class BrowserQuickLink {
 class BrowserQuickLinksService {
   BrowserQuickLinksService._();
 
-  static final BrowserQuickLinksService instance =
-      BrowserQuickLinksService._();
+  static final BrowserQuickLinksService instance = BrowserQuickLinksService._();
 
   static const String _storageKey = 'browser_quick_links_v1';
   static const int maxLinks = 12;
@@ -72,12 +71,13 @@ class BrowserQuickLinksService {
       ValueNotifier<List<BrowserQuickLink>>(const <BrowserQuickLink>[]);
 
   SharedPreferences? _prefs;
+  final _writer = BrowserStorageWriter();
   int _sequence = 0;
 
   Future<void> initialize(SharedPreferences prefs) async {
     if (_prefs != null) return;
     _prefs = prefs;
-    final raw = prefs.getString(_storageKey);
+    final raw = readBrowserStorage(prefs, _storageKey);
     if (raw == null) {
       links.value = _defaults();
       _persist();
@@ -87,20 +87,35 @@ class BrowserQuickLinksService {
       final decoded = jsonDecode(raw);
       if (decoded is List) {
         final restored = <BrowserQuickLink>[];
+        final ids = <String>{};
         for (final item in decoded) {
-          if (item is! Map) continue;
-          final link = BrowserQuickLink.fromJson(
-            item.map((key, value) => MapEntry(key.toString(), value)),
-          );
-          if (link.id.isEmpty || link.url.isEmpty) continue;
-          restored.add(link);
+          if (item is! Map) {
+            preserveBrowserStorage(prefs, _storageKey, raw);
+            continue;
+          }
+          try {
+            final link = BrowserQuickLink.fromJson(
+              item.map((key, value) => MapEntry(key.toString(), value)),
+            );
+            if (link.id.isEmpty || !BrowserUrl.isWebUrl(link.url)) {
+              preserveBrowserStorage(prefs, _storageKey, raw);
+              continue;
+            }
+            if (!ids.add(link.id)) continue;
+            restored.add(link);
+          } catch (_) {
+            preserveBrowserStorage(prefs, _storageKey, raw);
+          }
         }
         // 上限可能随版本调整，旧数据可能超出：恢复时截断，别让 UI 撑破
         links.value = List<BrowserQuickLink>.unmodifiable(
           restored.take(maxLinks),
         );
+      } else {
+        preserveBrowserStorage(prefs, _storageKey, raw);
       }
     } catch (e) {
+      preserveBrowserStorage(prefs, _storageKey, raw);
       debugPrint('[QuickLinks] 恢复快捷访问失败: $e');
     }
   }
@@ -115,7 +130,7 @@ class BrowserQuickLinksService {
 
   BrowserQuickLink? add({required String url, String? title}) {
     final normalized = BrowserUrl.normalize(url);
-    if (normalized.isEmpty) return null;
+    if (!BrowserUrl.isWebUrl(normalized)) return null;
     final existing = links.value.where((item) => item.url == normalized);
     if (existing.isNotEmpty) {
       update(existing.first.id, title: title);
@@ -128,10 +143,7 @@ class BrowserQuickLinksService {
       title: _normalizeTitle(title, normalized),
       createdAt: DateTime.now(),
     );
-    links.value = List<BrowserQuickLink>.unmodifiable([
-      ...links.value,
-      link,
-    ]);
+    links.value = List<BrowserQuickLink>.unmodifiable([...links.value, link]);
     _persist();
     return link;
   }
@@ -140,10 +152,8 @@ class BrowserQuickLinksService {
     final index = links.value.indexWhere((item) => item.id == id);
     if (index < 0) return;
     final current = links.value[index];
-    final normalizedUrl = url == null
-        ? current.url
-        : BrowserUrl.normalize(url);
-    if (normalizedUrl.isEmpty) return;
+    final normalizedUrl = url == null ? current.url : BrowserUrl.normalize(url);
+    if (!BrowserUrl.isWebUrl(normalizedUrl)) return;
     final nextTitle = title == null
         ? current.title
         : _normalizeTitle(title, normalizedUrl);
@@ -200,11 +210,7 @@ class BrowserQuickLinksService {
   void _persist() {
     final prefs = _prefs;
     if (prefs == null) return;
-    unawaited(
-      prefs.setString(
-        _storageKey,
-        jsonEncode(links.value.map((item) => item.toJson()).toList()),
-      ),
-    );
+    final json = jsonEncode(links.value.map((item) => item.toJson()).toList());
+    _writer.enqueue(() => prefs.setString(_storageKey, json));
   }
 }

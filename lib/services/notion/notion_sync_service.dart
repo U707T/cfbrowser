@@ -16,7 +16,7 @@ enum DuplicateAction {
   /// 已存在则跳过，不做任何操作（返回旧 page URL）
   skip,
 
-  /// archive 旧 page，重新创建一份
+  /// 新页面完整保存后再 archive 旧 page
   overwrite,
 }
 
@@ -60,10 +60,7 @@ class NotionDuplicateException implements Exception {
 /// createPage (前 100 块) → appendBlockChildren (剩余分批) → 写 ExportHistory。
 class NotionSyncService {
   NotionSyncService({required this.config, NotionClient? client})
-    : assert(
-        config.isComplete,
-        'NotionConfig 必须先校验 isComplete 才能创建 service',
-      ),
+    : assert(config.isComplete, 'NotionConfig 必须先校验 isComplete 才能创建 service'),
       _client = client ?? NotionClient(config.integrationToken!);
 
   final NotionConfig config;
@@ -101,6 +98,14 @@ class NotionSyncService {
     if (posts.isEmpty) {
       throw NotionApiException('No posts to sync');
     }
+    // 导出工具会跳过获取失败的批次；不能用残缺内容替换旧的完整同步。
+    final expectedIds = exportScope == ExportScope.firstPostOnly
+        ? detail.postStream.stream.take(1).toSet()
+        : detail.postStream.stream.toSet();
+    final fetchedIds = posts.map((post) => post.id).toSet();
+    if (!fetchedIds.containsAll(expectedIds)) {
+      throw NotionApiException('部分楼层未能获取，已保留旧同步内容，请重试');
+    }
 
     // 2. 渲染 markdown,再转 Notion blocks
     onProgress?.call(const NotionSyncProgress(SyncPhase.convert));
@@ -115,15 +120,10 @@ class NotionSyncService {
     // Discourse cooked 里 emoji 被渲染成 img.emoji,我们已过滤;raw 里是字面文本,
     // 不转换就会以"冒号包名字"的形式落到 Notion,影响阅读。
     final withEmojis = resolved.emojis.fromShortcodes();
-    debugPrint('[NotionSync] resolved markdown:\n$withEmojis');
-    final blocks = markdownToNotionBlocks(_preprocessDiscourseBbcode(withEmojis));
+    final blocks = markdownToNotionBlocks(
+      _preprocessDiscourseBbcode(withEmojis),
+    );
     debugPrint('[NotionSync] generated blocks: ${blocks.length}');
-    for (var i = 0; i < blocks.length; i++) {
-      final b = blocks[i];
-      if (b['type'] == 'image') {
-        debugPrint('[NotionSync]   block[$i] image: ${b['image']}');
-      }
-    }
 
     // 3. 去重查询(整篇话题:postId=null)
     final existingPageId = await _client.queryPage(
@@ -142,12 +142,7 @@ class NotionSyncService {
             duplicated: true,
           );
         case DuplicateAction.overwrite:
-          try {
-            await _client.archivePage(existingPageId);
-          } catch (e) {
-            debugPrint('[NotionSync] archive old page failed: $e');
-            // 失败也继续：新建一份,旧的留着用户自己清。
-          }
+          break;
       }
     }
 
@@ -172,13 +167,18 @@ class NotionSyncService {
             .take(_kChildrenPerRequest)
             .toList();
         onProgress?.call(
-          NotionSyncProgress(
-            SyncPhase.append,
-            current: i + 1,
-            total: batches,
-          ),
+          NotionSyncProgress(SyncPhase.append, current: i + 1, total: batches),
         );
         await _client.appendBlockChildren(pageId, slice);
+      }
+    }
+
+    // 新建或追加失败时保留旧页，避免一次失败同步隐藏原有内容。
+    if (existingPageId != null) {
+      try {
+        await _client.archivePage(existingPageId);
+      } catch (_) {
+        debugPrint('[NotionSync] 新页面已保存，旧页面归档失败，保留两份');
       }
     }
 
@@ -211,7 +211,9 @@ class NotionSyncService {
     onProgress?.call(const NotionSyncProgress(SyncPhase.convert));
     final resolved = _resolveUploadShortUrls(markdown, [post]);
     final withEmojis = resolved.emojis.fromShortcodes();
-    final blocks = markdownToNotionBlocks(_preprocessDiscourseBbcode(withEmojis));
+    final blocks = markdownToNotionBlocks(
+      _preprocessDiscourseBbcode(withEmojis),
+    );
 
     // 去重:按 (topicId, postId) 双键。如果 database 没有 Post ID 字段
     // (老用户尚未升级),降级到只按 topicId 查 —— 后果是同一 topic 下任意 post
@@ -225,7 +227,9 @@ class NotionSyncService {
       );
     } on NotionApiException catch (e) {
       if (_looksLikeMissingProperty(e)) {
-        debugPrint('[NotionSync] Post ID property missing, fallback to topicId-only query');
+        debugPrint(
+          '[NotionSync] Post ID property missing, fallback to topicId-only query',
+        );
         existingPageId = await _client.queryPage(
           config.databaseId!,
           topicId: detail.id,
@@ -245,11 +249,7 @@ class NotionSyncService {
             duplicated: true,
           );
         case DuplicateAction.overwrite:
-          try {
-            await _client.archivePage(existingPageId);
-          } catch (e) {
-            debugPrint('[NotionSync] archive old post page failed: $e');
-          }
+          break;
       }
     }
 
@@ -265,7 +265,9 @@ class NotionSyncService {
       );
     } on NotionApiException catch (e) {
       if (_looksLikeMissingProperty(e)) {
-        debugPrint('[NotionSync] Post ID property missing, fallback to legacy schema');
+        debugPrint(
+          '[NotionSync] Post ID property missing, fallback to legacy schema',
+        );
         // 不带 Post ID
         final legacy = _buildPostProperties(detail: detail, post: post)
           ..remove('Post ID');
@@ -291,13 +293,18 @@ class NotionSyncService {
             .take(_kChildrenPerRequest)
             .toList();
         onProgress?.call(
-          NotionSyncProgress(
-            SyncPhase.append,
-            current: i + 1,
-            total: batches,
-          ),
+          NotionSyncProgress(SyncPhase.append, current: i + 1, total: batches),
         );
         await _client.appendBlockChildren(pageId, slice);
+      }
+    }
+
+    // 新建或追加失败时保留旧页，避免一次失败同步隐藏原有内容。
+    if (existingPageId != null) {
+      try {
+        await _client.archivePage(existingPageId);
+      } catch (_) {
+        debugPrint('[NotionSync] 新页面已保存，旧页面归档失败，保留两份');
       }
     }
 
@@ -449,7 +456,9 @@ class NotionSyncService {
         '[NotionSync] post #${post.postNumber} cooked imgs: ${urls.length}',
       );
     }
-    final totalUploadInRaw = RegExp(r'upload://[^\s\)\]<>"]+').allMatches(markdown).length;
+    final totalUploadInRaw = RegExp(r'upload://[^\s\)\]<>"]+')
+        .allMatches(markdown)
+        .length;
     debugPrint('[NotionSync] raw upload:// occurrences: $totalUploadInRaw');
 
     final segments = markdown.split(RegExp(r'\n---\n'));
@@ -488,11 +497,6 @@ class NotionSyncService {
     final doc = html_parser.parseFragment(cooked);
     final allImgs = doc.querySelectorAll('img');
     debugPrint('[NotionSync] cooked all imgs: ${allImgs.length}');
-    for (final img in allImgs) {
-      debugPrint(
-        '[NotionSync]   img attrs: ${img.attributes} parent=${img.parent?.localName} parentAttrs=${img.parent?.attributes}',
-      );
-    }
     final urls = <String>[];
     for (final img in allImgs) {
       // 跳过 emoji 这种装饰小图标
@@ -525,10 +529,7 @@ class NotionSyncService {
     final converted = raw.replaceAllMapped(detailsRe, (m) {
       final summary = (m.group(1) ?? '详情').trim();
       final body = (m.group(2) ?? '').trim();
-      final quoted = body
-          .split('\n')
-          .map((line) => '> $line')
-          .join('\n');
+      final quoted = body.split('\n').map((line) => '> $line').join('\n');
       return '> ▾ **$summary**\n>\n$quoted';
     });
     return converted;

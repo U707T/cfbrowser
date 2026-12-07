@@ -18,6 +18,7 @@ import '../services/browser/browser_tabs_service.dart';
 import '../services/browser/browser_predictive_back.dart';
 import '../services/browser/browser_search_engine.dart';
 import '../services/browser/browser_url.dart';
+import '../services/browser/browser_privacy.dart';
 import '../services/browser/browser_webview_tuning.dart';
 import '../services/browser/offline_snapshot.dart';
 import '../services/browser/scroll_restore_gate.dart';
@@ -211,6 +212,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
 
   /// A3 离线快照：保存中避免重复触发。
   bool _snapshotSaving = false;
+  bool _linkMenuOpen = false;
+  bool _navigationBusy = false;
 
   late final BrowserTabsService _tabs;
   late final String _tabId;
@@ -287,7 +290,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
         if (numberOfMatches <= 0) {
           _findStatus.value = isDoneCounting ? '无结果' : '';
         } else {
-          _findStatus.value = '$activeMatch/$numberOfMatches';
+          _findStatus.value = '${activeMatch + 1}/$numberOfMatches';
         }
       },
     );
@@ -329,6 +332,16 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   @override
   void didPopNext() {
     _isCurrentRoute = true;
+    if (_tabs.byId(_tabId) == null) {
+      // 标签可能在上层面板中被关闭，返回时不能复活无主的 WebView。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop();
+        }
+      });
+      return;
+    }
+    _tabs.setActive(_tabId);
     _syncSessionReconcileTimer(_currentUrl);
     // 被盖住期间 _t 可能已经过期：回来时立即补一次会话对账，不用等
     // 60s 定时器才收敛（🔵3）。
@@ -355,7 +368,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     final route = ModalRoute.of(context);
     return shouldClaimBackGesture(
       isCurrentRoute: route == null || route.isCurrent,
-      hasHistory: _canGoBack || (_tabs.byId(_tabId)?.canGoBack ?? false),
+      hasHistory: _tabs.byId(_tabId)?.canGoBack ?? _canGoBack,
       renderGone: webViewRenderGone,
       isPopup: _isPopup,
       hasController: _controller != null,
@@ -746,8 +759,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   InAppWebViewSettings _buildSettings() {
     final settings = WebViewSettings.visible;
     if (_isPrivate) {
-      settings.incognito = true;
-      settings.sharedCookiesEnabled = false;
+      settings.incognito = BrowserPrivacy.isolatesSession;
+      settings.sharedCookiesEnabled = !BrowserPrivacy.isolatesSession;
       settings.cacheEnabled = false;
       settings.isInspectable = false;
     }
@@ -781,8 +794,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
 
     final theme = Theme.of(context);
     final tab = _tabs.byId(_tabId);
-    final canGoBack = _canGoBack || (tab?.canGoBack ?? false);
-    final canGoForward = _canGoForward || (tab?.canGoForward ?? false);
+    final canGoBack = tab?.canGoBack ?? _canGoBack;
+    final canGoForward = tab?.canGoForward ?? _canGoForward;
     final isBookmarked = ref.watch(
       webBookmarkProvider.select(
         (list) => list.any((e) => e.url == _currentUrl),
@@ -908,7 +921,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                       children: [
                         const Icon(Symbols.visibility_off_rounded),
                         const SizedBox(width: 8),
-                        const Text('无痕标签页'),
+                        Text(BrowserPrivacy.tabLabel),
                       ],
                     ),
                   ),
@@ -1019,6 +1032,26 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                       ],
                     ),
                   ),
+                  const PopupMenuItem(
+                    value: 'history',
+                    child: Row(
+                      children: [
+                        Icon(Symbols.history_rounded),
+                        SizedBox(width: 8),
+                        Text('浏览历史'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'downloads',
+                    child: const Row(
+                      children: [
+                        Icon(Symbols.download_rounded),
+                        SizedBox(width: 8),
+                        Text('下载'),
+                      ],
+                    ),
+                  ),
                   PopupMenuItem(
                     value: 'library',
                     child: Row(
@@ -1093,6 +1126,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               WebViewSettings.browserUserScripts,
                           findInteractionController: _findController,
                           shouldOverrideUrlLoading: _shouldOverrideUrlLoading,
+                          onLongPressHitTestResult: (controller, hit) =>
+                              unawaited(_showLinkActions(controller, hit)),
                           onCreateWindow: widget.allowPopups
                               ? _openPopupWindow
                               : null,
@@ -1170,10 +1205,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               );
                             });
                             // 渲染进程退出后重建：接着打开刚才的页面。
-                            final initialUrl =
-                                webViewGeneration > 0 && _currentUrl.isNotEmpty
-                                ? _currentUrl
-                                : widget.url;
+                            final initialUrl = _currentUrl;
                             // 弹窗的页面由网页自己往窗口里塞，不能在这里再 load 一次。
                             if (!_isPopup && initialUrl.isNotEmpty) {
                               // 站内页面先把本地代理从待命唤醒，再做 cookie
@@ -1186,6 +1218,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               _ensureWebViewUse(initialUrl);
                               final use = _webViewUse;
                               if (use != null) await use.ready;
+                              if (!mounted || _controller != controller) return;
                               await controller.loadUrl(
                                 urlRequest: URLRequest(url: WebUri(initialUrl)),
                               );
@@ -1199,6 +1232,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                             }
                           },
                           onLoadStart: (controller, url) {
+                            if (!mounted || _controller != controller) return;
                             final urlString = url?.toString() ?? '';
                             if (_loadFailure != null) {
                               setState(() => _loadFailure = null);
@@ -1217,6 +1251,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               _navigationRevision += 1;
                               _historyStateSettled = false;
                               _isLoading = true;
+                              _progress = 0;
+                              if (_currentUrl != urlString) _currentTitle = '';
                               _currentUrl = urlString;
                               // 新文档从顶部开始；但如果这次加载正是要恢复
                               // 阅读位置的那一次，保留原值，避免加载没完成
@@ -1233,9 +1269,11 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                             });
                           },
                           onProgressChanged: (controller, progress) {
+                            if (!mounted || _controller != controller) return;
                             setState(() => _progress = progress / 100);
                           },
                           onLoadStop: (controller, url) async {
+                            if (!mounted || _controller != controller) return;
                             final revision = _navigationRevision;
                             if (mounted) setState(() => _isLoading = false);
                             // 无痕标签不把 WebView cookie 带回 jar；站外页面也
@@ -1259,7 +1297,9 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               debugPrint('[WebViewPage] onLoadStop 查询失败: $e');
                               return;
                             }
-                            if (!mounted || revision != _navigationRevision) {
+                            if (!mounted ||
+                                _controller != controller ||
+                                revision != _navigationRevision) {
                               return;
                             }
                             final urlString = url?.toString();
@@ -1322,6 +1362,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                           },
                           onUpdateVisitedHistory:
                               (controller, url, isReload) async {
+                                if (!mounted || _controller != controller)
+                                  return;
                                 final revision = _navigationRevision;
                                 final urlString = url?.toString();
                                 if (_currentUrl.isEmpty &&
@@ -1350,6 +1392,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                                   return;
                                 }
                                 if (!mounted ||
+                                    _controller != controller ||
                                     revision != _navigationRevision) {
                                   return;
                                 }
@@ -1379,12 +1422,14 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                                 }
                               },
                           onTitleChanged: (controller, title) {
+                            if (!mounted || _controller != controller) return;
                             if (title != null && title.isNotEmpty) {
                               setState(() => _currentTitle = title);
                               _tabs.updateTitle(_tabId, title);
                             }
                           },
                           onReceivedError: (controller, request, error) {
+                            if (!mounted || _controller != controller) return;
                             if (request.isForMainFrame == false) return;
                             final failedUrl = request.url.toString();
                             // 上一次导航的失败回调可能在新的导航开始后才到，
@@ -1395,6 +1440,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                             }
                             setState(() {
                               _isLoading = false;
+                              _historyStateSettled = true;
                               _loadFailure = _LoadFailure(
                                 url: failedUrl,
                                 message: error.description,
@@ -1403,14 +1449,14 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                           },
                           onDownloadStarting: (controller, request) {
                             final url = request.url.toString();
-                            ref
-                                .read(downloadProvider.notifier)
-                                .startDownload(
-                                  url: url,
-                                  suggestedFilename: request.suggestedFilename,
-                                  mimeType: request.mimeType,
-                                  contentLength: request.contentLength,
-                                );
+                            unawaited(
+                              _downloadFromPage(
+                                url: url,
+                                suggestedFilename: request.suggestedFilename,
+                                mimeType: request.mimeType,
+                                contentLength: request.contentLength,
+                              ),
+                            );
                             // Windows（WebView2）收到 null 会继续走平台默认下载，
                             // 和我们这里的应用内下载变成两份（一份进系统下载目录）；
                             // 显式取消平台下载，Android 忽略该返回值。
@@ -1484,13 +1530,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
           ),
           IconButton(
             tooltip: _isLoading ? '停止' : context.l10n.common_refresh,
-            onPressed: _isLoading
-                ? () => _controller?.stopLoading()
-                // 渲染进程退出后 controller 已摘掉，直接 reload 不会有反应，
-                // 要走重建（上游 2ab8f953）
-                : () => webViewRenderGone
-                      ? reloadAfterRenderGone()
-                      : _controller?.reload(),
+            onPressed: _refreshOrStop,
             icon: Icon(
               _isLoading ? Symbols.close_rounded : Symbols.refresh_rounded,
             ),
@@ -1537,18 +1577,13 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
           ),
           const SizedBox(height: 12),
           Text(
-            _isPrivate ? '无痕浏览' : 'cfbrowser',
+            _isPrivate ? BrowserPrivacy.tabLabel : 'cfbrowser',
             textAlign: TextAlign.center,
             style: theme.textTheme.headlineSmall,
           ),
           const SizedBox(height: 4),
           Text(
-            _isPrivate
-                ? (io.Platform.isLinux
-                      // WPE 没有 incognito 实现，无痕只做到不写历史
-                      ? '不记录浏览历史（Linux 预览版：cookie 仍与普通标签共享）'
-                      : '不记录浏览历史，也不共享站点登录态')
-                : '输入网址，或从下面的入口开始',
+            _isPrivate ? BrowserPrivacy.description : '输入网址，或从下面的入口开始',
             textAlign: TextAlign.center,
             style: theme.textTheme.bodySmall?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
@@ -1716,64 +1751,245 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     );
   }
 
-  Future<void> _goBack() async {
+  Future<void> _refreshOrStop() async {
     final controller = _controller;
-    if (controller == null) return;
-    // 渲染进程退出后 controller 已摘掉，历史查询会抛平台异常；
-    // 这里兜住并回落到标签级历史，避免手势/返回键直接变成未处理错误。
-    bool canGoBack = false;
     try {
-      canGoBack = await controller.canGoBack();
-    } catch (e) {
-      debugPrint('[WebViewPage] 读取后退状态失败: $e');
-    }
-    if (canGoBack) {
-      // 告诉 recordNavigation 这一次是遍历而不是新导航。
-      _pendingTraversalTarget = _tabs.byId(_tabId)?.backUrl;
-      try {
-        await controller.goBack();
-      } catch (e) {
-        debugPrint('[WebViewPage] 网页后退失败: $e');
+      if (webViewRenderGone) {
+        reloadAfterRenderGone();
+      } else if (_isLoading) {
+        await controller?.stopLoading();
+        if (mounted) {
+          setState(() {
+            _isLoading = false;
+            _historyStateSettled = true;
+          });
+        }
+      } else if (_currentUrl.isNotEmpty) {
+        await controller?.reload();
       }
-      return;
-    }
-    final url = _tabs.stepBack(_tabId);
-    if (url != null) {
-      _pendingTraversalTarget = null;
-      try {
-        await controller.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
-      } catch (e) {
-        debugPrint('[WebViewPage] 标签历史后退失败: $e');
-      }
+    } catch (_) {
+      if (mounted) ToastService.showError('页面操作失败，请重新打开标签');
     }
   }
 
-  Future<void> _goForward() async {
-    final controller = _controller;
-    if (controller == null) return;
-    bool canGoForward = false;
+  /// 只处理链接与图片，普通文本长按仍交给 WebView 的选字菜单。
+  Future<void> _showLinkActions(
+    InAppWebViewController controller,
+    InAppWebViewHitTestResult hit,
+  ) async {
+    if (!mounted || !_isCurrentRoute || _linkMenuOpen || _isPopup) return;
+    final type = hit.type;
+    final isImage =
+        type == InAppWebViewHitTestResultType.IMAGE_TYPE ||
+        type == InAppWebViewHitTestResultType.SRC_IMAGE_ANCHOR_TYPE;
+    final isLink =
+        type == InAppWebViewHitTestResultType.SRC_ANCHOR_TYPE ||
+        type == InAppWebViewHitTestResultType.SRC_IMAGE_ANCHOR_TYPE;
+    if (!isImage && !isLink) return;
+    _linkMenuOpen = true;
     try {
-      canGoForward = await controller.canGoForward();
-    } catch (e) {
-      debugPrint('[WebViewPage] 读取前进状态失败: $e');
+      String? link = isLink && !isImage ? hit.extra : null;
+      String? image = isImage ? hit.extra : null;
+      if (isLink && isImage) {
+        try {
+          final node = await controller.requestFocusNodeHref();
+          link = node?.url?.toString();
+          image = node?.src?.toString() ?? image;
+        } catch (_) {}
+      }
+      if (!mounted || _controller != controller) return;
+      final linkUrl = link != null && BrowserUrl.isWebUrl(link) ? link : null;
+      final imageUrl = image != null && BrowserUrl.isWebUrl(image)
+          ? image
+          : null;
+      final target = linkUrl ?? imageUrl;
+      if (target == null) return;
+      final action = await showModalBottomSheet<String>(
+        context: context,
+        showDragHandle: true,
+        useSafeArea: true,
+        builder: (sheetContext) => SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 8,
+                ),
+                child: Text(
+                  target,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Symbols.open_in_new_rounded),
+                title: Text(
+                  _isPrivate ? '在新的${BrowserPrivacy.tabLabel}打开' : '在新标签页打开',
+                ),
+                onTap: () => Navigator.pop(sheetContext, 'open'),
+              ),
+              ListTile(
+                leading: const Icon(Symbols.tab_rounded),
+                title: const Text('在后台标签页打开'),
+                onTap: () => Navigator.pop(sheetContext, 'background'),
+              ),
+              ListTile(
+                leading: const Icon(Symbols.content_copy_rounded),
+                title: const Text('复制地址'),
+                onTap: () => Navigator.pop(sheetContext, 'copy'),
+              ),
+              if (imageUrl != null)
+                ListTile(
+                  leading: const Icon(Symbols.image_rounded),
+                  title: const Text('打开图片'),
+                  onTap: () => Navigator.pop(sheetContext, 'image'),
+                ),
+              if (imageUrl != null)
+                ListTile(
+                  leading: const Icon(Symbols.content_copy_rounded),
+                  title: const Text('复制图片地址'),
+                  onTap: () => Navigator.pop(sheetContext, 'copy_image'),
+                ),
+              ListTile(
+                leading: const Icon(Symbols.download_rounded),
+                title: Text(imageUrl != null ? '下载图片' : '下载链接'),
+                onTap: () => Navigator.pop(sheetContext, 'download'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (!mounted) return;
+      switch (action) {
+        case 'open':
+        case 'image':
+          _saveScrollToTab();
+          final tab = _tabs.create(
+            url: action == 'image' ? imageUrl! : target,
+            isPrivate: _isPrivate,
+          );
+          _switchToTab(tab);
+        case 'background':
+          _tabs.create(url: target, isPrivate: _isPrivate, activate: false);
+          ToastService.showSuccess('已加入后台标签页');
+        case 'copy_image':
+          await Clipboard.setData(ClipboardData(text: imageUrl!));
+          if (mounted) ToastService.showSuccess('图片地址已复制');
+        case 'copy':
+          await Clipboard.setData(ClipboardData(text: target));
+          if (mounted) ToastService.showSuccess('地址已复制');
+        case 'download':
+          await _downloadFromPage(url: imageUrl ?? target);
+      }
+    } catch (_) {
+      if (mounted) ToastService.showError('无法读取这个链接，请重试');
+    } finally {
+      _linkMenuOpen = false;
     }
-    if (canGoForward) {
-      _pendingTraversalTarget = _tabs.byId(_tabId)?.forwardUrl;
-      try {
-        await controller.goForward();
-      } catch (e) {
-        debugPrint('[WebViewPage] 网页前进失败: $e');
+  }
+
+  Future<void> _downloadFromPage({
+    required String url,
+    String? suggestedFilename,
+    String? mimeType,
+    int? contentLength,
+  }) async {
+    if (!mounted) return;
+    if (!BrowserUrl.isWebUrl(url)) {
+      ToastService.showInfo('暂不支持此类网页下载，请使用网站提供的直接下载链接');
+      return;
+    }
+    if (_isPrivate) {
+      final confirmed = await showAppDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('保存下载文件'),
+          content: const Text(
+            '下载文件和下载记录会保留在本机，关闭标签不会删除它们。下载器使用普通会话，隔离会话中的登录附件可能无法下载。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('下载'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+    try {
+      await ref
+          .read(downloadProvider.notifier)
+          .startDownload(
+            url: url,
+            suggestedFilename: suggestedFilename,
+            mimeType: mimeType,
+            contentLength: contentLength,
+          );
+    } catch (_) {
+      if (mounted) ToastService.showError('无法创建下载，请检查存储空间后重试');
+    }
+  }
+
+  Future<void> _goBack() => _traverseHistory(back: true);
+
+  Future<void> _goForward() => _traverseHistory(back: false);
+
+  bool _traversing = false;
+
+  Future<void> _traverseHistory({required bool back}) async {
+    final controller = _controller;
+    final tab = _tabs.byId(_tabId);
+    if (tab == null || _traversing) return;
+    final target = back ? tab.backUrl : tab.forwardUrl;
+    if (target == null) return;
+    if (controller == null) {
+      if (webViewRenderGone) {
+        _pendingTraversalTarget = target;
+        await _navigateToUrl(target);
       }
       return;
     }
-    final url = _tabs.stepForward(_tabId);
-    if (url != null) {
-      _pendingTraversalTarget = null;
+    _traversing = true;
+    try {
+      // 冷恢复后的 WebView 只有当前页。用 loadUrl 回退一次后，它的原生
+      // 历史会与标签历史方向相反；必须核对目标，不能只看 canGoBack。
+      String? nativeTarget;
       try {
-        await controller.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
-      } catch (e) {
-        debugPrint('[WebViewPage] 标签历史前进失败: $e');
+        final history = await controller.getCopyBackForwardList();
+        final entries = history?.list;
+        final current = history?.currentIndex;
+        if (entries != null && current != null) {
+          final index = current + (back ? -1 : 1);
+          if (index >= 0 && index < entries.length) {
+            nativeTarget = entries[index].url?.toString();
+          }
+        }
+      } catch (_) {
+        // 平台不支持历史快照时使用已保存的 URL 历史。
       }
+      if (!mounted || controller != _controller) return;
+      _pendingTraversalTarget = target;
+      if (nativeTarget == target) {
+        if (back) {
+          await controller.goBack();
+        } else {
+          await controller.goForward();
+        }
+      } else {
+        await controller.loadUrl(urlRequest: URLRequest(url: WebUri(target)));
+      }
+    } catch (_) {
+      _pendingTraversalTarget = null;
+      if (mounted) ToastService.showError('页面切换失败，请重试');
+    } finally {
+      _traversing = false;
     }
   }
 
@@ -1839,6 +2055,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   }
 
   void _closeActiveTab() {
+    _saveScrollToTab();
     if (_isPopup) {
       _tabs.close(_tabId);
       final opener = widget.openerTabId;
@@ -1858,6 +2075,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   }
 
   Future<void> _showTabs() async {
+    _saveScrollToTab();
+    _tabs.setActive(_tabId);
     await showBrowserTabsSheet(
       context,
       onSelect: (tab) {
@@ -2091,6 +2310,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
       return;
     }
     setState(() => _snapshotSaving = true);
+    // 保存可能跨越路由销毁，预先取得全局 notifier，不能完成后再读已失效的 ref。
+    final downloads = ref.read(downloadProvider.notifier);
     ToastService.showInfo('正在保存离线快照（仅静态内容，动态功能会失效）…');
     try {
       final raw = await controller.evaluateJavascript(
@@ -2119,15 +2340,13 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
         ToastService.showError('离线快照保存失败：没有可保存的内容');
         return;
       }
-      ref
-          .read(downloadProvider.notifier)
-          .addCompletedFile(
-            url: pageUrl,
-            fileName: p.basename(result.savePath),
-            savePath: result.savePath,
-            fileSize: result.bytes,
-            mimeType: 'application/zip',
-          );
+      downloads.addCompletedFile(
+        url: pageUrl,
+        fileName: p.basename(result.savePath),
+        savePath: result.savePath,
+        fileSize: result.bytes,
+        mimeType: 'application/zip',
+      );
       if (!mounted) return;
       final missing = result.missingAssetCount > 0
           ? '，${result.missingAssetCount} 个图片未抓到'
@@ -2164,12 +2383,6 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
         if (tab != null && mounted) _switchToTab(tab);
         break;
       case 'new_private_tab':
-        // Linux 的 WPE 包没有 incognito 实现，开出来的「无痕」标签其实
-        // 与普通标签共享 cookie，不如直接说清楚。
-        if (io.Platform.isLinux) {
-          ToastService.showError('Linux 预览版暂不支持无痕标签');
-          break;
-        }
         final tab = _tabs.create(isPrivate: true);
         if (mounted) _switchToTab(tab);
         break;
@@ -2205,6 +2418,15 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
       case 'library':
         _openLibrary();
         break;
+      case 'history':
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const WebHistoryPage()),
+        );
+        break;
+      case 'downloads':
+        DownloadListPage.navigateTo();
+        break;
       case 'copy_url':
         _copyUrl();
         break;
@@ -2224,7 +2446,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     InAppWebViewController controller,
     CreateWindowAction action,
   ) async {
-    if (!mounted) return false;
+    if (!mounted || _controller != controller || action.hasGesture == false)
+      return false;
     unawaited(
       Navigator.of(context).push(
         MaterialPageRoute(
@@ -2233,6 +2456,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
             allowPopups: true,
             windowId: action.windowId,
             openerTabId: _tabId,
+            private: _isPrivate,
           ),
         ),
       ),
@@ -2270,9 +2494,13 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
       if (scheme == 'http' || scheme == 'https') {
         final urlString = url.toString();
         if (_isAcceleratedUrl(urlString)) {
-          await _ensureGatewayStarted(urlString);
+          if (navigationAction.isForMainFrame) {
+            await _ensureGatewayStarted(urlString);
+          } else {
+            unawaited(_ensureGatewayStarted(urlString));
+          }
         }
-        _ensureWebViewUse(urlString);
+        if (navigationAction.isForMainFrame) _ensureWebViewUse(urlString);
       }
       return NavigationActionPolicy.ALLOW;
     }
@@ -2322,13 +2550,22 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   /// 先截图盖在 WebView 之上，让对话框模糊的是静态图像。
   /// 截图覆盖后 WebView 也不再持有 InputConnection，键盘可立即弹出。
   Future<void> _showUrlInput() async {
-    final snapshot = await _controller?.takeScreenshot();
+    Uint8List? snapshot;
+    try {
+      snapshot = await _controller?.takeScreenshot();
+    } catch (_) {
+      // 截图失败仍允许输入地址（例如渲染进程刚被回收）。
+    }
     if (!mounted) return;
     if (snapshot != null) {
       setState(() => _webViewSnapshot = snapshot);
     }
 
     final textController = TextEditingController(text: _currentUrl);
+    textController.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _currentUrl.length,
+    );
     final focusNode = FocusNode();
     try {
       await showAppDialog(
@@ -2383,7 +2620,17 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     );
     if (url.isEmpty) return;
     final controller = _controller;
-    if (controller == null) return;
+    if (controller == null) {
+      if (webViewRenderGone && mounted) {
+        setState(() {
+          _currentUrl = url;
+          _currentTitle = '';
+          _loadFailure = null;
+        });
+        reloadAfterRenderGone();
+      }
+      return;
+    }
     try {
       if (_isAcceleratedUrl(url)) {
         await _ensureGatewayStarted(url);
@@ -2416,29 +2663,18 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   }
 
   Future<void> _handleBackNavigation() async {
-    final controller = _controller;
-    if (controller == null) {
-      if (mounted) Navigator.of(context).pop();
-      return;
-    }
-    bool canGoBack = false;
+    if (_navigationBusy) return;
+    _navigationBusy = true;
     try {
-      canGoBack = await controller.canGoBack();
-    } catch (e) {
-      debugPrint('[WebViewPage] 读取后退状态失败: $e');
+      if (_tabs.byId(_tabId)?.canGoBack == true &&
+          (_controller != null || webViewRenderGone)) {
+        await _goBack();
+      } else if (mounted) {
+        Navigator.of(context).pop();
+      }
+    } finally {
+      _navigationBusy = false;
     }
-    if (canGoBack) {
-      // 走 _goBack：它会记下这次遍历的目标 URL，标签历史才不会把「后退」
-      // 当成一次新导航（那会截断前进栈）
-      await _goBack();
-      return;
-    }
-    final tab = _tabs.byId(_tabId);
-    if (tab?.canGoBack == true) {
-      await _goBack();
-      return;
-    }
-    if (mounted) Navigator.of(context).pop();
   }
 
   Future<void> _copyUrl() async {

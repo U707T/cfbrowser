@@ -54,19 +54,19 @@
 - `just`（可选，仅作为本地命令入口）
 
 ```bash
-git clone --recurse-submodules https://github.com/1molchuan/fluxdo.git
-cd fluxdo
+git clone --recurse-submodules https://github.com/U707T/cfbrowser.git
+cd cfbrowser
 dart run melos bootstrap                 # 初始化 workspace
 dart run tool/project_prep.dart app      # pub get、l10n 生成、代理证书同步，等价于 just sync
 dart tool/flutterw.dart build apk --release --target-platform android-arm64 \
-  --build-name 1.2.1 --build-number 2026102408
+  --build-name 1.5.0 --build-number 2026120701
 ```
 
-`flutterw` 会在构建前用 `cargo ndk` 编译对应架构的 Rust 库并放进 `android/app/src/main/jniLibs/`。两个架构各出一个 APK，不出合并包。
+`flutterw` 会在构建前用 `cargo ndk` 编译对应架构的 Rust 库并放进 `android/app/src/main/jniLibs/`。正式发布仅提供 Android arm64 APK。
 
 桌面预览版：Linux 用 `tool/flatpak_build.sh <输出.flatpak>` 打 Flatpak 包（设计说明见 [docs/desktop/linux-design.md](docs/desktop/linux-design.md)）；Windows 在 Windows 上用 `dart tool/flutterw.dart build windows --release` 构建，开发虚拟机脚本在 `tool/windows_vm/`。
 
-版本号约定：`--build-name` 是用户可见的版本号，`--build-number` 用「日期 + 两位序号」且只增不减。Git tag 与版本号一致，不带 `v` 前缀。预发布版本带 `-beta` 一类后缀，GitHub Release 标为 Pre-release；App 内的更新检查只看正式版（Latest），不会推送预发布版本。
+版本号约定：`--build-name` 是用户可见的版本号，`--build-number` 用「日期 + 两位序号」且只增不减。Git tag 使用 `v<版本号>`；推送 `main` 运行验证构建，推送 `v*` tag 才创建 Release。预发布版本带 `-beta` 或 `-rc` 后缀，GitHub Release 标为 Pre-release；App 内的更新检查只看正式版（Latest），不会推送预发布版本。
 
 子模块：
 

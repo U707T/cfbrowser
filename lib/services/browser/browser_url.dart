@@ -10,21 +10,47 @@ class BrowserUrl {
   /// 默认搜索。Bing 在国内可直连，且不像 Google 那样需要额外网络条件。
   static const String searchTemplate = 'https://www.bing.com/search?q={query}';
 
-  static final RegExp _schemePattern = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://');
-  static final RegExp _hostPattern = RegExp(r'^[a-zA-Z0-9.-]+(:\d+)?(/.*)?$');
+  static final RegExp _schemePattern = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*:');
 
   /// 把地址栏输入变成可加载的 URL；空输入返回空字符串。
   static String normalize(String raw, {String template = searchTemplate}) {
     final value = raw.trim();
     if (value.isEmpty) return '';
 
-    if (_schemePattern.hasMatch(value)) return value;
-    if (value.startsWith('about:') || value.startsWith('data:')) return value;
+    if (isWebUrl(value)) return value;
+    if (value == 'about:blank') return value;
 
-    final looksLikeHost =
-        _hostPattern.hasMatch(value) &&
-        (value.contains('.') || value.startsWith('localhost'));
-    if (looksLikeHost) return 'https://$value';
+    // 先识别主机与端口；不能把 localhost:3000 当成 scheme。
+    if (!RegExp(r'\s').hasMatch(value) && !value.contains('://')) {
+      final candidate = value.startsWith('//')
+          ? 'https:$value'
+          : 'https://$value';
+      final uri = Uri.tryParse(candidate);
+      if (uri != null && uri.userInfo.isEmpty && isWebUrl(candidate)) {
+        final host = uri.host.toLowerCase();
+        final octets = host.split('.').map(int.tryParse).toList();
+        final ipv4 =
+            octets.length == 4 &&
+            octets.every((part) => part != null && part >= 0 && part <= 255);
+        final privateIpv4 =
+            ipv4 &&
+            (octets[0] == 127 ||
+                octets[0] == 10 ||
+                (octets[0] == 192 && octets[1] == 168) ||
+                (octets[0] == 172 && octets[1]! >= 16 && octets[1]! <= 31));
+        final local =
+            host == 'localhost' ||
+            host.endsWith('.localhost') ||
+            privateIpv4 ||
+            host == '::1' ||
+            host == '[::1]';
+        if (local || host.contains('.') || host.contains(':')) {
+          return local ? uri.replace(scheme: 'http').toString() : candidate;
+        }
+      }
+    }
+    // 地址栏只加载网页；应用协议由网页内的确认入口处理。
+    if (_schemePattern.hasMatch(value)) return '';
 
     return template.replaceFirst('{query}', Uri.encodeQueryComponent(value));
   }

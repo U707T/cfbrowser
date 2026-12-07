@@ -1,10 +1,54 @@
-import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
+import 'package:flutter_test/flutter_test.dart';
 
 import 'package:cfbrowser/services/data_management/data_backup_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('导入写入失败会恢复已写设置，false 不能算成功', () async {
+    SharedPreferences.setMockInitialValues({});
+    final platform = _FailOnceStore();
+    SharedPreferencesStorePlatform.instance = platform;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('theme_mode', 'old');
+    platform.failNextKey = 'flutter.seed_color';
+    await expectLater(
+      DataBackupService.importData(prefs, {
+        'data': {
+          'theme_mode': {'type': 'String', 'value': 'new'},
+          'seed_color': {'type': 'int', 'value': 42},
+        },
+      }),
+      throwsStateError,
+    );
+    await prefs.reload();
+    expect(prefs.getString('theme_mode'), 'old');
+    expect(prefs.containsKey('seed_color'), isFalse);
+  });
+
+  test('导入预校验先于写入，数值按声明类型落盘', () async {
+    SharedPreferences.setMockInitialValues({'theme_mode': 'old'});
+    final prefs = await SharedPreferences.getInstance();
+    await expectLater(
+      DataBackupService.importData(prefs, {
+        'data': {
+          'theme_mode': {'type': 'String', 'value': 'new'},
+          'seed_color': {'type': 'int', 'value': 'bad'},
+        },
+      }),
+      throwsFormatException,
+    );
+    expect(prefs.getString('theme_mode'), 'old');
+    await DataBackupService.importData(prefs, {
+      'data': {
+        'font_scale': {'type': 'double', 'value': 2},
+      },
+    });
+    expect(prefs.getDouble('font_scale'), 2.0);
+  });
 
   group('DataBackupService v2 反白名单', () {
     test('用户配置默认纳入(v1 白名单时代的漏备项)', () {
@@ -56,12 +100,19 @@ void main() {
         'ldc_user_info_username',
         'update_cache',
         'update_etag',
+        'cfbrowser_update_cache',
+        'cfbrowser_update_etag',
+        'download_items',
+        'download_segmented_inflight',
+        'browser_tabs_v1_corrupt_backup',
         'sticker_market_groups_cache',
         'bookmark_last_full_sync_42',
         'blob_image_cache_last_sweep',
         // 会话/凭证
         'linux_do_csrf_token',
         'linux_do_username',
+        '__secure_fallback__ai_provider_key_test',
+        '__secure_fallback__session',
         'auth_passive_logout_history_v1',
         'bg_shared_session_key',
         'one_time_password',
@@ -91,4 +142,17 @@ void main() {
       }
     });
   });
+}
+
+class _FailOnceStore extends InMemorySharedPreferencesStore {
+  _FailOnceStore() : super.empty();
+  String? failNextKey;
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) {
+    if (key == failNextKey) {
+      failNextKey = null;
+      return Future.value(false);
+    }
+    return super.setValue(valueType, key, value);
+  }
 }

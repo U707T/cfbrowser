@@ -74,6 +74,7 @@ class DownloadService {
 
   /// 初始化下载专用 Dio 实例
   void initialize() {
+    if (_initialized) return;
     _dio = DiscourseDio.create(
       // 下载不受并发限制、不过盾
       kind: DiscourseDioKind.download,
@@ -121,9 +122,8 @@ class DownloadService {
     }
   }
 
-  static const String _temporaryFilePrefix = '.fluxdo-download-';
-  static const String _temporaryFileSuffix = '.part';
   static const String _reservationMarkerPrefix = 'fluxdo-reservation-';
+  static final Set<String> _activePaths = <String>{};
 
   /// 启动期对账：清理上次进程被杀/崩溃留下的下载临时文件与占位文件。
   ///
@@ -152,12 +152,13 @@ class DownloadService {
     if (!await directory.exists()) return 0;
     var removed = 0;
     try {
-      await for (final entity in directory.list(followLinks: false)) {
+      final canonical = Directory(await directory.resolveSymbolicLinks());
+      await for (final entity in canonical.list(followLinks: false)) {
         if (entity is! File) continue;
+        if (_activePaths.contains(p.normalize(entity.path))) continue;
         final name = p.basename(entity.path);
-        final isTemporary =
-            name.startsWith(_temporaryFilePrefix) &&
-            name.endsWith(_temporaryFileSuffix);
+        final isTemporary = RegExp(r'^\.fluxdo-download-[a-f0-9]{32}\.part$')
+            .hasMatch(name);
         if (!isTemporary && !await _hasReservationMarker(entity)) continue;
         try {
           await entity.delete();
@@ -176,10 +177,11 @@ class DownloadService {
     try {
       final raf = await file.open();
       try {
-        final bytes = await raf.read(_reservationMarkerPrefix.length + 8);
-        return utf8
-            .decode(bytes, allowMalformed: true)
-            .startsWith(_reservationMarkerPrefix);
+        final expectedLength = _reservationMarkerPrefix.length + 32;
+        if (await raf.length() != expectedLength) return false;
+        final bytes = await raf.read(expectedLength);
+        return RegExp(r'^fluxdo-reservation-[a-f0-9]{32}$')
+            .hasMatch(utf8.decode(bytes, allowMalformed: true));
       } finally {
         await raf.close();
       }
@@ -204,6 +206,7 @@ class DownloadService {
     int? expectedSize,
   }) async {
     try {
+      if (!_initialized) initialize();
       await _downloadWithFallback(
         url: url,
         reservation: reservation,
@@ -553,14 +556,23 @@ class DownloadService {
       final candidate = File(directChildPath(candidateName));
       try {
         candidate.createSync(exclusive: true);
-        reservationMarker = 'fluxdo-reservation-${_randomToken()}';
-        candidate.writeAsStringSync(reservationMarker, flush: true);
-        reservedFile = candidate;
       } on FileSystemException {
         if (FileSystemEntity.typeSync(candidate.path, followLinks: false) ==
             FileSystemEntityType.notFound) {
           rethrow;
         }
+        continue;
+      }
+      // 创建成功后的写盘失败是存储错误，不能当成重名继续无限建空文件。
+      try {
+        reservationMarker = 'fluxdo-reservation-${_randomToken()}';
+        candidate.writeAsStringSync(reservationMarker, flush: true);
+        reservedFile = candidate;
+      } catch (_) {
+        try {
+          candidate.deleteSync();
+        } catch (_) {}
+        rethrow;
       }
     }
 
@@ -587,6 +599,10 @@ class DownloadService {
       rethrow;
     }
 
+    _activePaths.addAll([
+      p.normalize(reservedFile.path),
+      p.normalize(temporaryFile.path),
+    ]);
     return DownloadReservation._(
       requestedFileName: safeFileName,
       reservationMarker: reservationMarker!,
@@ -630,6 +646,7 @@ class DownloadReservation {
     if (_finished) return;
     await _temporaryFile.rename(_reservedFile.path);
     _finished = true;
+    _forgetActive();
   }
 
   /// 下载失败或放弃名称时，尽力清理临时文件和仍属于本次预留的占位文件。
@@ -655,6 +672,12 @@ class DownloadReservation {
       Error.throwWithStackTrace(firstError, firstStackTrace!);
     }
     _finished = true;
+    _forgetActive();
+  }
+
+  void _forgetActive() {
+    DownloadService._activePaths.remove(p.normalize(_reservedFile.path));
+    DownloadService._activePaths.remove(p.normalize(_temporaryFile.path));
   }
 
   Future<void> _deleteOwnedPlaceholder() async {

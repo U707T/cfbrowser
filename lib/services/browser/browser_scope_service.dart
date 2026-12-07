@@ -1,4 +1,8 @@
+import 'dart:convert';
+
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'browser_storage_recovery.dart';
 
 /// [BrowserScopeService.setMitmHosts] 的结果（Wave B B3）。
 ///
@@ -74,8 +78,14 @@ class BrowserScopeService {
   /// 未初始化时 getter 返回默认值，保证网关启动路径永远不会拿到空范围
   /// （空范围 = Rust 侧「除 CF 验证域名外全部 MITM」，那是更激进的默认值）。
   Future<void> initialize(SharedPreferences prefs) async {
-    final stored = prefs.getStringList(_hostsKey);
-    if (stored == null) return;
+    final stored = prefs.get(_hostsKey);
+    _hosts = const [...defaultHosts];
+    if (stored is! List<String>) {
+      if (stored != null) {
+        preserveBrowserStorage(prefs, _hostsKey, jsonEncode(stored));
+      }
+      return;
+    }
     final normalized = normalizeAll(stored);
     if (normalized.isEmpty) return;
     _hosts = normalized;
@@ -104,9 +114,12 @@ class BrowserScopeService {
     }
     // 不允许清空：空范围会被 Rust 解释成「全部 MITM」，反而比默认更宽
     final restoredDefaults = accepted.isEmpty;
-    _hosts = restoredDefaults ? const [...defaultHosts] : accepted;
+    final next = restoredDefaults ? const [...defaultHosts] : accepted;
     final p = prefs ?? await SharedPreferences.getInstance();
-    await p.setStringList(_hostsKey, _hosts);
+    if (!await p.setStringList(_hostsKey, next)) {
+      throw StateError('无法保存加速范围');
+    }
+    _hosts = next;
     return MitmHostsUpdate(
       accepted: mitmHosts,
       rejected: rejected,

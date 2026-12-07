@@ -19,8 +19,7 @@ permissions:
   contents: write
 
 jobs:
-  # 静态检查与针对性单测。仓库里还有大量 info 级 lint（上游遗留），
-  # 因此这里只做提示，不阻断构建；真正的门禁是下面的编译。
+  # error 必须阻断发布；上游遗留的 warning/info 保留提示。
   analyze-and-test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -48,17 +47,31 @@ jobs:
         run: dart run tool/project_prep.dart app
 
       # devtools_extension 是独立包（不参与 App 构建），排除掉
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          VERSION=$(sed -n 's/^version: \([^+]*\).*/\1/p' pubspec.yaml)
+          test "$RELEASE_TAG" = "v$VERSION"
+          test -s "highlights/$RELEASE_TAG.md"
+
       - name: Analyze
-        continue-on-error: true
-        run: flutter analyze --no-pub lib test
+        run: flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib test
 
       - name: Targeted tests
         run: |
           flutter test --no-pub \
             test/models/browser_tab_test.dart \
-            test/services/browser_scope_service_test.dart \
-            test/services/browser_quick_links_service_test.dart \
-            test/services/browser_tabs_service_test.dart \
+            test/services/browser*_test.dart \
+            test/widgets/browser_tabs_sheet_test.dart \
+            test/services/site_acceleration_toggle_test.dart \
+            test/services/offline_snapshot_test.dart \
+            test/services/deep_link_service_test.dart \
+            test/services/scroll_restore_gate_test.dart \
+            test/providers/web_history_provider_test.dart \
+            test/providers/download_provider_test.dart \
+            test/services/download*_test.dart \
             test/services/segmented_download_test.dart \
             test/services/proxy_leaf_trust_test.dart \
             test/services/web_bookmark_provider_test.dart \
@@ -67,11 +80,13 @@ jobs:
             test/services/network/interceptors/error_interceptor_test.dart \
             test/services/update_service_abi_test.dart \
             test/services/bookmark_transfer_test.dart \
-            test/services/browser_search_engine_test.dart \
-            test/services/browser_predictive_back_test.dart \
-            test/services/browser_predictive_back_layering_test.dart
+            test/services/data_backup_service_test.dart \
+            test/services/local_draft_store_test.dart \
+            test/services/notion_sync_service_test.dart \
+            test/services/webview_trust_test.dart
 
   build-android:
+    needs: analyze-and-test
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -171,33 +186,41 @@ jobs:
 
       # 守住签名：APK 证书指纹必须等于 secrets 里那把，回落 debug 就失败
       - name: Verify APK signing
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
           EXPECTED=$(keytool -list -v -keystore android/keystore/release.jks \
-            -storepass "${{ secrets.KEYSTORE_PASSWORD }}" -alias "${{ secrets.KEY_ALIAS }}" \
-            | sed -n 's/.*SHA256: //p' | tr -d ':' | tr 'A-Z' 'a-z')
-          echo "expected=$EXPECTED"
-          # runner 只装了 NDK，没有完整 build-tools，apksigner 不在 PATH；
-          # keytool 能直接读 APK 里的签名块，不必额外装 SDK 组件
-          GOT=$(keytool -printcert -jarfile cfbrowser-arm64-v8a.apk 2>/dev/null \
+            -storepass:env KEYSTORE_PASSWORD \
             | sed -n 's/.*SHA256: //p' | head -1 | tr -d ':' | tr 'A-Z' 'a-z')
+          echo "expected=$EXPECTED"
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner | sort -V | tail -1)
+          test -n "$APKSIGNER"
+          GOT=$("$APKSIGNER" verify --verbose --print-certs cfbrowser-arm64-v8a.apk \
+            | sed -n 's/Signer #1 certificate SHA-256 digest: //p' | tr 'A-Z' 'a-z')
           echo "apk -> $GOT"
-          if [ "$GOT" != "$EXPECTED" ]; then
+          if [ -z "$EXPECTED" ] || [ "$GOT" != "$EXPECTED" ]; then
             echo "::error::APK 的签名指纹与预期不符（回落成 debug 签名了？）"
             exit 1
           fi
+          sha256sum cfbrowser-arm64-v8a.apk > cfbrowser-arm64-v8a.apk.sha256
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: cfbrowser-apk
-          path: cfbrowser-arm64-v8a.apk
+          path: |
+            cfbrowser-arm64-v8a.apk
+            cfbrowser-arm64-v8a.apk.sha256
           if-no-files-found: error
 
       - name: Create release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: cfbrowser-arm64-v8a.apk
+          files: |
+            cfbrowser-arm64-v8a.apk
+            cfbrowser-arm64-v8a.apk.sha256
+          body_path: highlights/${{ github.ref_name }}.md
           generate_release_notes: true
           prerelease: ${{ contains(github.ref, '-rc') || contains(github.ref, '-beta') }}

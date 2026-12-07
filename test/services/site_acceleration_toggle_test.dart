@@ -3,6 +3,16 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('SiteAccelerationToggle', () {
+    test('停用时移除所有覆盖当前站点的重叠规则', () {
+      final plan = SiteAccelerationToggle.plan(
+        currentHosts: ['example.com', 'cdn.example.com', 'linux.do'],
+        urlOrHost: 'https://cdn.example.com/a',
+      );
+      expect(plan.isValid, isTrue);
+      expect(plan.nextHosts, ['linux.do']);
+      expect(plan.requiresConfirm, isTrue);
+      expect(plan.confirmReason, contains('cdn.example.com'));
+    });
     test('未覆盖的站点 → 启用并追加到范围末尾', () {
       final plan = SiteAccelerationToggle.plan(
         currentHosts: const ['linux.do', 'ldstatic.com'],

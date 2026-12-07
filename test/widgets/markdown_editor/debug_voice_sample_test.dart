@@ -85,7 +85,12 @@ void main() {
     await tester.runAsync(() async {
       await tester.tap(find.text('生成测试音频(debug)'));
       await tester.pump();
-      await Future<void>.delayed(const Duration(milliseconds: 300));
+      // 桌面还会检测/运行 ffmpeg，按完成状态等待，避免固定 300ms 竞态。
+      for (var i = 0; i < 100; i++) {
+        if (find.text('发送').evaluate().isNotEmpty) break;
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await tester.pump();
+      }
     });
     await tester.pumpAndSettle();
 

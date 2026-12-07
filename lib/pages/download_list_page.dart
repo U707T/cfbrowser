@@ -179,7 +179,7 @@ class _DownloadListPageState extends ConsumerState<DownloadListPage> {
                               SwipeAction(
                                 icon: Symbols.delete_rounded,
                                 color: Colors.red,
-                                label: S.current.myBrowser_delete,
+                                label: '移除记录',
                                 onPressed: () => ref
                                     .read(downloadProvider.notifier)
                                     .removeById(item.id),
@@ -289,7 +289,8 @@ class _DownloadListPageState extends ConsumerState<DownloadListPage> {
         ),
       if (ShareUtils.canShareFiles)
         ('share', Symbols.share_rounded, S.current.common_share),
-      ('delete', Symbols.delete_rounded, S.current.myBrowser_delete),
+      ('remove', Symbols.playlist_remove_rounded, '移除记录（保留文件）'),
+      ('delete', Symbols.delete_rounded, '删除文件与记录'),
     ];
 
     await AppBottomSheet.show<void>(
@@ -331,8 +332,34 @@ class _DownloadListPageState extends ConsumerState<DownloadListPage> {
         await _saveCopy(item, asNew: true);
       case 'share':
         _shareFile(item);
-      case 'delete':
+      case 'remove':
         ref.read(downloadProvider.notifier).removeById(item.id);
+      case 'delete':
+        final confirmed = await showAppDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('删除下载文件'),
+            content: Text('将删除「${item.fileName}」的本地文件与记录，此操作无法撤销。'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('删除'),
+              ),
+            ],
+          ),
+        );
+        if (confirmed != true || !mounted) return;
+        try {
+          await ref
+              .read(downloadProvider.notifier)
+              .deleteFileAndRecord(item.id);
+        } catch (_) {
+          if (mounted) ToastService.showError('文件删除失败，已保留记录，请重试');
+        }
     }
   }
 
@@ -378,7 +405,7 @@ class _DownloadListPageState extends ConsumerState<DownloadListPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(S.current.myBrowser_clearCompleted),
-        content: Text(S.current.myBrowser_clearCompletedConfirm),
+        content: const Text('清除所有已完成的下载记录？本地文件会保留。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),

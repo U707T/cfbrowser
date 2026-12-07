@@ -64,7 +64,7 @@ class LocalDraftStore {
         ),
       );
     } catch (_) {
-      await box.delete(_entryKey(accountId, draftKey));
+      // 损坏内容保留原记录，避免一次读取就丢掉尚未同步的正文。
       return null;
     }
   }
@@ -144,9 +144,8 @@ class LocalDraftStore {
   String? _normalizeFingerprint(String? fingerprint) {
     if (fingerprint == null) return null;
     try {
-      return DraftData.fromJson(
-        jsonDecode(fingerprint) as Map<String, dynamic>,
-      ).contentFingerprint;
+      return DraftData.fromJson(jsonDecode(fingerprint) as Map<String, dynamic>)
+          .contentFingerprint;
     } catch (_) {
       return fingerprint;
     }
@@ -198,11 +197,13 @@ class LocalDraftStore {
     final expiredKeys = <dynamic>[];
     for (final key in box.keys) {
       final raw = box.get(key);
-      final updatedAtRaw = raw?[_updatedAtKey] as String?;
-      final updatedAt = updatedAtRaw == null
+      // 只有已经同步的缓存才可按时间清理，本地唯一副本永久保留。
+      if (raw == null || raw['synced'] != true) continue;
+      final updatedAtRaw = raw[_updatedAtKey];
+      final updatedAt = updatedAtRaw is! String
           ? null
           : DateTime.tryParse(updatedAtRaw)?.toUtc();
-      if (updatedAt == null || updatedAt.isBefore(cutoff)) {
+      if (updatedAt != null && updatedAt.isBefore(cutoff)) {
         expiredKeys.add(key);
       }
     }

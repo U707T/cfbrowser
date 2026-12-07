@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:cfbrowser/services/browser/browser_tabs_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -14,6 +16,50 @@ void main() {
   });
 
   tearDown(() => service.resetForTest());
+
+  test('后台新标签不抢走当前页面，关闭后仍可恢复', () async {
+    SharedPreferences.setMockInitialValues({});
+    final service = BrowserTabsService.instance..resetForTest();
+    await service.initialize(await SharedPreferences.getInstance());
+    final current = service.create(url: 'https://current.example.com');
+    final background = service.create(
+      url: 'https://background.example.com',
+      activate: false,
+    );
+    expect(service.activeTabId.value, current.id);
+    expect(service.byId(background.id), isNotNull);
+    service.close(background.id);
+    expect(service.reopenLastClosed()?.url, background.url);
+  });
+
+  test('坏标签不影响其它标签恢复，并保留原始数据', () async {
+    final row = service.create(url: 'https://example.com/good').toJson();
+    final prefs = await SharedPreferences.getInstance();
+    final raw = jsonEncode([
+      '损坏的标签行',
+      {'id': 123},
+      {'id': row['id'], 'url': 'javascript:void(0)'},
+      row,
+      row,
+    ]);
+    await prefs.setString('browser_tabs_v1', raw);
+    service.resetForTest();
+    await service.initialize(prefs);
+    await Future<void>.delayed(Duration.zero);
+    expect(service.tabs.value, hasLength(1));
+    expect(service.active!.url, 'https://example.com/good');
+    expect(prefs.getString('browser_tabs_v1_corrupt_backup'), raw);
+  });
+
+  test('达到标签上限被淘汰的普通标签仍可重新打开', () {
+    final first = service.create(url: 'https://example.com/first');
+    for (var i = 0; i < BrowserTabsService.maxTabs; i++) {
+      service.create(url: 'https://example.com/$i');
+    }
+    expect(service.tabs.value, hasLength(BrowserTabsService.maxTabs));
+    expect(service.byId(first.id), isNull);
+    expect(service.reopenLastClosed()!.url, first.url);
+  });
 
   test('新建标签页时用初始地址初始化历史', () {
     final tab = service.create(url: 'https://example.com/a');

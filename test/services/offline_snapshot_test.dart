@@ -8,6 +8,38 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('OfflineSnapshotBuilder', () {
+    test('相对图片与 base 被正确改写，静态快照不再执行原网页脚本', () {
+      final snapshot = OfflineSnapshotBuilder.build(
+        url: 'https://example.com/pages/a',
+        html:
+            '<html><head><base href="/img/"><script>alert(1)</script></head>'
+            '<body onload="alert(2)"><img src="a.png" srcset="b.png 2x">'
+            '<a href="../next">下一页</a><iframe src="https://example.com"></iframe></body></html>',
+        title: 'test',
+        assets: [
+          SnapshotAsset(
+            url: 'https://example.com/img/a.png',
+            path: 'assets/a.png',
+            bytes: Uint8List.fromList([1]),
+          ),
+        ],
+        savedAt: DateTime(2026, 12, 7),
+      );
+      final html = utf8.decode(
+        ZipDecoder()
+            .decodeBytes(snapshot.bytes)
+            .findFile('index.html')!
+            .content,
+      );
+      expect(html, contains('src="assets/a.png"'));
+      expect(html, contains('href="https://example.com/next"'));
+      expect(html, isNot(contains('<base')));
+      expect(html, isNot(contains('<script')));
+      expect(html, isNot(contains('onload=')));
+      expect(html, isNot(contains('srcset=')));
+      expect(html, isNot(contains('<iframe')));
+      expect(html, contains('Content-Security-Policy'));
+    });
     test('改写图片地址、插入静态快照提示并写入 meta/资源', () {
       final snapshot = OfflineSnapshotBuilder.build(
         url: 'https://example.com/t/1',

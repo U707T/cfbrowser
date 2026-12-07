@@ -87,7 +87,7 @@ cfbrowser 做三件事：改名、开门、把范围变成设置项。
 | 能力 | 实现 |
 |---|---|
 | 多标签页 | `BrowserTabsService` 全局保存标签与 URL 级历史；`BrowserTabsSheet` 管理切换/关闭；切标签重建 WebView，后退/前进优先走 WebView 历史，走不通时回落到标签历史 |
-| 无痕标签 | `WebViewSettings` 开 `incognito`，跳过 `WebViewUse` cookie 重灌与 `CookieStoreObserver` 回写；不写 `webHistoryProvider`，不参与标签持久化 |
+| 隐私标签 | 1.5.0 起 Android/Linux 明确标为“不记历史”，不保存历史和标签但共享网站会话；Android 不启用会清空全局 Cookie 的插件 `incognito`。Windows 使用 InPrivate 会话；这些标签均跳过 `WebViewUse` cookie 重灌与 `CookieStoreObserver` 回写 |
 | 页内查找 | `FindInteractionController.findAll/findNext/clearMatches`，Android 走 `WebView.findAllAsync`，桌面映射到 WebKitGTK / WebView2 |
 | 桌面版网站 | 按标签覆盖桌面 UA，并打开 `useWideViewPort` / `loadWithOverviewMode`；`setSettings` 后 reload |
 | 阅读位置 | 每个标签保存滚动位置（document-start 脚本按 500ms 节流上报 `window.scrollY`），切标签、重开标签、冷启动后恢复；只覆盖窗口级滚动，内部滚动容器不保证 |

@@ -7,6 +7,7 @@ import 'package:synchronized/synchronized.dart';
 
 import '../models/web_bookmark.dart';
 import '../services/browser/browser_url.dart';
+import '../services/browser/browser_storage_recovery.dart';
 import 'theme_provider.dart';
 
 /// 网页收藏状态管理。所有修改顺序写入，写入成功才更新界面。
@@ -23,21 +24,32 @@ class WebBookmarkNotifier extends StateNotifier<List<WebBookmark>> {
        super(_load(prefs));
 
   static List<WebBookmark> _load(SharedPreferences prefs) {
-    final raw = prefs.get(_storageKey);
-    if (raw is! String) return const [];
+    final raw = readBrowserStorage(prefs, _storageKey);
+    if (raw == null) return const [];
     final Object? decoded;
     try {
       decoded = jsonDecode(raw);
     } on FormatException {
+      preserveBrowserStorage(prefs, _storageKey, raw);
       return const [];
     }
-    if (decoded is! List) return const [];
+    if (decoded is! List) {
+      preserveBrowserStorage(prefs, _storageKey, raw);
+      return const [];
+    }
     final urls = <String>{};
-    return List.unmodifiable([
-      for (final row in decoded)
-        if (_readRow(row) case final item?)
-          if (urls.add(item.url)) item,
-    ]);
+    final restored = <WebBookmark>[];
+    var damaged = false;
+    for (final row in decoded) {
+      final item = _readRow(row);
+      if (item == null) {
+        damaged = true;
+      } else if (urls.add(item.url)) {
+        restored.add(item);
+      }
+    }
+    if (damaged) preserveBrowserStorage(prefs, _storageKey, raw);
+    return List.unmodifiable(restored);
   }
 
   static WebBookmark? _readRow(Object? row) {

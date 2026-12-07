@@ -17,6 +17,21 @@ void main() {
     expect(restored.scrollY, 1234.5);
   });
 
+  test('恢复历史会过滤非法地址、执行上限并保留当前位置', () {
+    final data = buildTab().toJson();
+    data['history'] = [
+      'javascript:alert(1)',
+      ...List.generate(130, (i) => 'https://example.com/$i'),
+    ];
+    data['historyIndex'] = 110;
+    final tab = BrowserTab.fromJson(data);
+    expect(tab.history, hasLength(100));
+    expect(tab.history[tab.historyIndex], 'https://example.com/109');
+    expect(tab.history.any((url) => url.startsWith('javascript:')), isFalse);
+    data['history'] = [];
+    expect(BrowserTab.fromJson(data).historyIndex, -1);
+  });
+
   test('老数据缺少 scrollY 时按 0 处理', () {
     final json = buildTab().toJson()..remove('scrollY');
     expect(BrowserTab.fromJson(json).scrollY, 0);

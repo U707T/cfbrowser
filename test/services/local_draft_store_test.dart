@@ -175,13 +175,32 @@ void main() {
     expect(await store.read('alice', 'topic_42'), isNull);
   });
 
-  test('读取时清理超过保留期的本地草稿', () async {
+  test('未同步草稿超过保留期仍能恢复，坏记录读取不删除', () async {
+    final store = createStore();
+    await store.write(
+      accountId: 'alice',
+      draftKey: 'topic_9',
+      data: const DraftData(reply: '唯一的正文'),
+      sequence: 1,
+    );
+    now = now.add(const Duration(days: 365));
+    expect((await store.read('alice', 'topic_9'))!.data.reply, '唯一的正文');
+    await box.put('["alice","bad"]', {
+      'data': '{broken',
+      'updated_at': 'invalid',
+    });
+    expect(await store.read('alice', 'bad'), isNull);
+    expect(box.containsKey('["alice","bad"]'), isTrue);
+  });
+
+  test('只清理超过保留期的已同步缓存', () async {
     final store = createStore();
     await store.write(
       accountId: 'alice',
       draftKey: 'topic_42',
       data: const DraftData(reply: '过期内容', action: 'reply'),
       sequence: 1,
+      synced: true,
     );
 
     now = now.add(const Duration(days: 31));

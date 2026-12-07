@@ -1,3 +1,7 @@
+import '../services/browser/browser_privacy.dart';
+import '../services/browser/browser_url.dart';
+import '../utils/time_utils.dart';
+
 /// 浏览器标签页。
 ///
 /// cfbrowser 的标签页是「轻量级」的：不保持后台 WebView 常驻，只保存
@@ -60,7 +64,7 @@ class BrowserTab {
     if (trimmed.isNotEmpty) return trimmed;
     final host = Uri.tryParse(url)?.host;
     if (host != null && host.isNotEmpty) return host;
-    return isPrivate ? '无痕标签页' : '新标签页';
+    return isPrivate ? BrowserPrivacy.tabLabel : '新标签页';
   }
 
   BrowserTab copyWith({
@@ -102,13 +106,30 @@ class BrowserTab {
 
   factory BrowserTab.fromJson(Map<String, dynamic> json) {
     final rawHistory = json['history'];
-    final history = rawHistory is List
-        ? rawHistory.whereType<String>().toList(growable: false)
-        : const <String>[];
+    final history = <String>[];
     final rawIndex = json['historyIndex'];
-    final index = rawIndex is int
-        ? rawIndex.clamp(-1, history.isEmpty ? -1 : history.length - 1).toInt()
-        : (history.isEmpty ? -1 : history.length - 1);
+    var index = -1;
+    if (rawHistory is List && rawHistory.isNotEmpty) {
+      final originalIndex = rawIndex is int && rawIndex >= 0
+          ? rawIndex.clamp(0, rawHistory.length - 1)
+          : rawHistory.length - 1;
+      for (var i = 0; i < rawHistory.length; i++) {
+        final value = rawHistory[i];
+        if (value is! String || !BrowserUrl.isWebUrl(value)) continue;
+        history.add(value);
+        if (i <= originalIndex) index = history.length - 1;
+      }
+    }
+    if (history.isNotEmpty && index < 0) index = 0;
+    // 保留当前位置及其附近历史，恢复时也执行上限。
+    if (history.length > 100) {
+      final start = (index - 99).clamp(0, history.length - 100);
+      final kept = history.sublist(start, start + 100);
+      history
+        ..clear()
+        ..addAll(kept);
+      index -= start;
+    }
     return BrowserTab(
       id: json['id'] as String? ?? '',
       url: json['url'] as String? ?? '',
@@ -116,7 +137,7 @@ class BrowserTab {
       history: history,
       historyIndex: index,
       updatedAt:
-          DateTime.tryParse(json['updatedAt'] as String? ?? '') ??
+          TimeUtils.parseUtcTime(json['updatedAt'] as String?) ??
           DateTime.now(),
       isPrivate: json['isPrivate'] as bool? ?? false,
       desktopMode: json['desktopMode'] as bool? ?? false,

@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/legacy.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/browser/browser_storage_recovery.dart';
 import '../models/download_item.dart';
 import '../pages/download_list_page.dart';
 import '../services/download/download_failure_summary.dart';
@@ -22,6 +23,7 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
   static const String _storageKey = 'download_items';
 
   final SharedPreferences _prefs;
+  final _writer = BrowserStorageWriter();
 
   /// 正在进行中的下载 CancelToken，key = item.id
   final Map<String, CancelToken> _cancelTokens = {};
@@ -43,16 +45,21 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
   /// 逐条容错：一条坏记录（旧版本字段变化/手改过的 prefs）只跳过它自己，
   /// 不能让整份下载历史变空（审计 🔵4）。
   static List<DownloadItem> _load(SharedPreferences prefs) {
-    final jsonStr = prefs.getString(_storageKey);
+    final jsonStr = readBrowserStorage(prefs, _storageKey);
     if (jsonStr == null) return [];
     try {
       final list = jsonDecode(jsonStr) as List;
       final items = <DownloadItem>[];
+      var damaged = false;
       for (final raw in list) {
-        if (raw is! Map) continue;
-        final item = _itemFromJson(Map<String, dynamic>.from(raw));
-        if (item != null) items.add(item);
+        final item = raw is Map<String, dynamic> ? _itemFromJson(raw) : null;
+        if (item != null) {
+          items.add(item);
+        } else {
+          damaged = true;
+        }
       }
+      if (damaged) _preserveCorruptJson(prefs, jsonStr);
       return items;
     } catch (_) {
       // 整表 JSON 坏掉：先把原串另存一份再当空表，否则下一次 _save() 会用
@@ -62,14 +69,9 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     }
   }
 
-  /// 把损坏的原始 JSON 备份到 `<key>_corrupt_<millis>`，保留现场（🔵2）。
+  /// 每张表保留一份损坏原文，避免无限增加备份。
   static void _preserveCorruptJson(SharedPreferences prefs, String raw) {
-    final backupKey =
-        '${_storageKey}_corrupt_${DateTime.now().millisecondsSinceEpoch}';
-    unawaited(
-      prefs.setString(backupKey, raw).then((_) {}, onError: (Object _) {}),
-    );
-    debugPrint('[DownloadProvider] 下载记录 JSON 损坏，已备份到 $backupKey');
+    preserveBrowserStorage(prefs, _storageKey, raw);
   }
 
   static DownloadItem? _itemFromJson(Map<String, dynamic> json) {
@@ -132,6 +134,26 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     String? mimeType,
     int? contentLength,
   }) async {
+    try {
+      await _startDownload(
+        url: url,
+        suggestedFilename: suggestedFilename,
+        mimeType: mimeType,
+        contentLength: contentLength,
+      );
+    } catch (_) {
+      ToastService.showError('无法创建下载，请检查存储空间与权限');
+    }
+  }
+
+  Future<void> _startDownload({
+    required String url,
+    String? suggestedFilename,
+    String? mimeType,
+    int? contentLength,
+  }) async {
+    // 启动清扫必须先结束，避免把刚创建的下载当作上次中断的残留。
+    await DownloadService.instance.sweepStaleDownloadFiles();
     // 快速解析初始文件名（不等待网络），立即反馈用户
     final initialFileName = DownloadService.resolveFileName(
       url,
@@ -280,6 +302,11 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
 
   /// 重试下载
   Future<void> retry(DownloadItem item) async {
+    if (!state.any(
+      (entry) =>
+          entry.id == item.id && entry.status == DownloadItemStatus.failed,
+    ))
+      return;
     // 删除旧记录
     removeById(item.id);
     // 重新下载
@@ -302,7 +329,7 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     );
   }
 
-  /// 删除记录（同时删除本地文件）
+  /// 移除记录；已完成文件保留，正在下载的临时文件由取消流程清理。
   ///
   /// 找不到这条记录就直接返回：不能拿 `state.first` 顶替，否则连点重试时
   /// 会删掉另一条已完成下载的文件（审计 02-4）。
@@ -311,27 +338,23 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     _cancelTokens.remove(id);
     final index = state.indexWhere((e) => e.id == id);
     if (index < 0) return;
-    _deleteSavedFile(state[index]);
     state = state.where((e) => e.id != id).toList();
     _save();
   }
 
-  /// 删除记录对应的下载文件（下载始终落在应用目录里，是真实路径）。
-  void _deleteSavedFile(DownloadItem item) {
-    try {
-      final file = File(item.savePath);
-      if (file.existsSync()) file.deleteSync();
-    } catch (_) {}
+  /// 用户明确选择删除文件后才调用；失败时保留记录供重试。
+  Future<void> deleteFileAndRecord(String id) async {
+    final matches = state.where((item) => item.id == id);
+    if (matches.isEmpty) return;
+    final item = matches.first;
+    if (item.status != DownloadItemStatus.completed) return;
+    final file = File(item.savePath);
+    if (await file.exists()) await file.delete();
+    removeById(id);
   }
 
-  /// 清除已完成的记录
+  /// 清除已完成的记录，不删除本地文件。
   void clearCompleted() {
-    // 删除已完成的本地文件
-    for (final item in state) {
-      if (item.status == DownloadItemStatus.completed) {
-        _deleteSavedFile(item);
-      }
-    }
     state = state
         .where((e) => e.status != DownloadItemStatus.completed)
         .toList();
@@ -381,7 +404,7 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
   /// 持久化到 SharedPreferences
   void _save() {
     final jsonStr = jsonEncode(state.map((e) => e.toJson()).toList());
-    _prefs.setString(_storageKey, jsonStr);
+    _writer.enqueue(() => _prefs.setString(_storageKey, jsonStr));
   }
 
   /// 获取下载目录（与其它保存入口共用同一套解析/回退逻辑）

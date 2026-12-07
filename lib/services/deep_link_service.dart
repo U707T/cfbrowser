@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
+
 import 'package:app_links/app_links.dart';
 import 'package:flutter/material.dart';
+
 import '../pages/topic_detail_page/topic_detail_page.dart';
 import '../pages/user_profile_page.dart';
 import '../pages/webview_login_page.dart';
@@ -12,11 +14,21 @@ import 'discourse/discourse_service.dart';
 import 'startup/forum_bootstrap.dart';
 import 'user_api_key_login_flow.dart';
 import 'user_api_key_service.dart';
+import 'browser/browser_url.dart';
 
 /// Deep Link 服务
 /// 处理从外部链接打开应用的场景
 class DeepLinkService {
-  DeepLinkService._();
+  DeepLinkService._()
+    : _prepareForumNetwork = (() =>
+          ensureForumNetworkReady(reason: 'deep_link'));
+
+  @visibleForTesting
+  DeepLinkService.forTesting({
+    required Future<void> Function() prepareForumNetwork,
+  }) : _prepareForumNetwork = prepareForumNetwork;
+
+  final Future<void> Function() _prepareForumNetwork;
   static final DeepLinkService _instance = DeepLinkService._();
   static DeepLinkService get instance => _instance;
 
@@ -94,7 +106,7 @@ class DeepLinkService {
 
   /// 处理链接
   void _handleLink(Uri uri) {
-    if (_navigatorContext == null) {
+    if (_navigatorContext == null || !_navigatorContext!.mounted) {
       debugPrint('DeepLinkService: 导航 context 未就绪');
       return;
     }
@@ -103,26 +115,30 @@ class DeepLinkService {
     final url = uri.toString();
 
     if (!_canHandleUri(uri)) {
-      debugPrint('DeepLinkService: 未知链接类型 $url');
+      debugPrint('DeepLinkService: 未知链接类型');
       return;
     }
-
-    // 深链冷启动会直接 push 话题/资料页，不经过 MainPage；这里补上论坛
-    // 网络栈的启动（幂等），否则 priming / 会话判定一直不会跑。
-    unawaited(ensureForumNetworkReady(reason: 'deep_link'));
 
     // 防重复：1秒内相同链接不重复处理
     final now = DateTime.now();
     if (_lastHandledUri == uri &&
         _lastHandledTime != null &&
         now.difference(_lastHandledTime!).inSeconds < 1) {
-      debugPrint('DeepLinkService: 忽略重复链接 $uri');
+      debugPrint('DeepLinkService: 忽略重复链接');
       return;
     }
     _lastHandledUri = uri;
     _lastHandledTime = now;
 
-    debugPrint('DeepLinkService: 收到链接 $url');
+    // 通用网页先分流，不能把第三方 /t/123、/u/name 当成论坛页面。
+    if (BrowserUrl.isWebUrl(url) && !_isLinuxDoHost(uri.host)) {
+      WebViewPage.open(context, url);
+      return;
+    }
+    unawaited(_prepareForumNetwork());
+
+    // 链接可能含邮箱登录令牌或 OAuth payload，不写原文日志。
+    debugPrint('DeepLinkService: 处理站内链接');
 
     // 浏览器授权登录回调:discourse://auth_redirect?payload=...
     // (discourse:// 是站点 auth_redirect 默认白名单 scheme,App 已注册)
@@ -182,7 +198,7 @@ class DeepLinkService {
       return;
     }
 
-    debugPrint('DeepLinkService: 未知链接类型 $url');
+    debugPrint('DeepLinkService: 未知链接类型');
   }
 
   /// 处理自定义 scheme
@@ -240,7 +256,7 @@ class DeepLinkService {
 
   /// 处理邮箱链接登录
   Future<void> _handleEmailLogin(BuildContext context, String url) async {
-    debugPrint('DeepLinkService: 处理邮箱链接登录: $url');
+    debugPrint('DeepLinkService: 处理邮箱链接登录');
     final result = await Navigator.of(context).push<bool>(
       MaterialPageRoute(builder: (_) => WebViewLoginPage(initialUrl: url)),
     );
@@ -288,7 +304,7 @@ class DeepLinkService {
     // 浏览器授权登录回调(仅 auth_redirect,不接管其他 discourse:// 链接)
     if (uri.scheme == 'discourse' && uri.host == 'auth_redirect') return true;
     if (uri.scheme != 'http' && uri.scheme != 'https') return false;
-    return _isLinuxDoHost(uri.host);
+    return BrowserUrl.isWebUrl(uri.toString());
   }
 
   static bool _isLinuxDoHost(String host) {

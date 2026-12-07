@@ -47,6 +47,11 @@ void main() {
     );
     final bookmarks = WebBookmarkNotifier(prefs);
     expect(bookmarks.isBookmarked(url), isTrue);
+    await Future<void>.delayed(Duration.zero);
+    expect(
+      prefs.getString('web_bookmarks_corrupt_backup'),
+      prefs.getString('web_bookmarks'),
+    );
     for (final invalid in ['about:blank', 'https://', 'https:path']) {
       await expectLater(bookmarks.toggle(invalid, ''), throwsFormatException);
     }
@@ -87,16 +92,10 @@ void main() {
     ]);
     // 已有网址不覆盖用户改过的标题；无效地址被丢弃
     expect(added, 1);
-    expect(
-      bookmarks.state.map((item) => item.url),
-      [url, otherUrl],
-    );
+    expect(bookmarks.state.map((item) => item.url), [url, otherUrl]);
     expect(bookmarks.state.first.title, '我的标题');
     await prefs.reload();
-    expect(
-      (jsonDecode(prefs.getString('web_bookmarks')!) as List).length,
-      2,
-    );
+    expect((jsonDecode(prefs.getString('web_bookmarks')!) as List).length, 2);
 
     await bookmarks.replaceAll([sample(otherUrl), sample(otherUrl)]);
     expect(bookmarks.state.map((item) => item.url), [otherUrl]);

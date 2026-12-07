@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:archive/archive.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import 'package:html/dom.dart' as dom;
+import 'package:html/parser.dart' as html_parser;
 
 import '../download_service.dart';
 
@@ -16,10 +18,17 @@ const String offlineSnapshotCollectScript = r'''
 (function () {
   try {
     var images = [];
+    var clone = document.documentElement.cloneNode(true);
+    var copiedImages = clone.querySelectorAll('img');
     var seen = {};
     var list = document.images || [];
     for (var i = 0; i < list.length; i++) {
       var src = list[i].currentSrc || list[i].src || '';
+      if (copiedImages[i]) {
+        copiedImages[i].setAttribute('src', src);
+        copiedImages[i].removeAttribute('srcset');
+        copiedImages[i].removeAttribute('loading');
+      }
       if (!src) continue;
       if (src.indexOf('http:') !== 0 && src.indexOf('https:') !== 0) continue;
       if (seen[src]) continue;
@@ -27,7 +36,7 @@ const String offlineSnapshotCollectScript = r'''
       images.push(src);
     }
     return {
-      html: document.documentElement ? document.documentElement.outerHTML : '',
+      html: clone.outerHTML,
       title: document.title || '',
       url: location.href,
       images: images
@@ -98,16 +107,51 @@ class OfflineSnapshotBuilder {
     required DateTime savedAt,
     int missingAssetCount = 0,
   }) {
-    var rewritten = html;
-    for (final asset in assets) {
-      final relative = asset.path;
-      // outerHTML 里属性值会把 & 转义成 &amp;，两种形式都要替换。
-      final escaped = asset.url.replaceAll('&', '&amp;');
-      if (escaped != asset.url) {
-        rewritten = rewritten.replaceAll(escaped, relative);
-      }
-      rewritten = rewritten.replaceAll(asset.url, relative);
+    final document = html_parser.parse(html);
+    final source = Uri.parse(url);
+    final originalBase = document
+        .querySelector('base[href]')
+        ?.attributes['href'];
+    final base = originalBase == null ? source : source.resolve(originalBase);
+    final byUrl = {for (final asset in assets) asset.url: asset.path};
+    for (final node in document.querySelectorAll(
+      'script,iframe,object,embed,base,link,meta[http-equiv]',
+    )) {
+      node.remove();
     }
+    for (final node in document.querySelectorAll('*')) {
+      node.attributes.removeWhere(
+        (key, _) => key.toString().toLowerCase().startsWith('on'),
+      );
+      node.attributes.remove('srcset');
+      if (node.localName == 'img') {
+        final src = node.attributes['src'];
+        if (src != null) {
+          final resolved = base.resolve(src).toString();
+          node.attributes['src'] = byUrl[resolved] ?? resolved;
+        }
+        node.attributes.remove('loading');
+      }
+      if (node.localName == 'a') {
+        final href = node.attributes['href'];
+        if (href != null && !href.startsWith('#')) {
+          final resolved = base.resolve(href);
+          if (resolved.scheme == 'http' || resolved.scheme == 'https') {
+            node.attributes['href'] = resolved.toString();
+          } else {
+            node.attributes.remove('href');
+          }
+        }
+      }
+    }
+    // 快照打开后不执行脚本、不提交表单、不自动向原站请求，缺图保留地址但禁载。
+    document.head?.nodes.insert(
+      0,
+      dom.Element.tag('meta')
+        ..attributes['http-equiv'] = 'Content-Security-Policy'
+        ..attributes['content'] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'",
+    );
+    var rewritten = document.outerHtml;
 
     rewritten = _insertBanner(
       rewritten,
@@ -177,7 +221,7 @@ class OfflineSnapshotBuilder {
         '${savedAt.year}-${two(savedAt.month)}-${two(savedAt.day)} '
         '${two(savedAt.hour)}:${two(savedAt.minute)}';
     final missing = missingAssetCount > 0
-        ? '；$missingAssetCount 个资源未抓到，仍指向原地址'
+        ? '；$missingAssetCount 个资源未抓到，离线时不显示'
         : '';
     return '\n<div id="cfbrowser-offline-snapshot-banner" style="position:fixed;'
         'left:0;right:0;top:0;z-index:2147483647;padding:6px 10px;'
@@ -240,19 +284,22 @@ class OfflineSnapshotService {
 
     final unique = <String>[];
     final seen = <String>{};
+    var missing = 0;
     for (final raw in imageUrls) {
       final candidate = raw.trim();
       if (candidate.isEmpty || !seen.add(candidate)) continue;
       final scheme = Uri.tryParse(candidate)?.scheme.toLowerCase();
       if (scheme != 'http' && scheme != 'https') continue;
-      unique.add(candidate);
-      if (unique.length >= maxImages) break;
+      if (unique.length >= maxImages) {
+        missing++;
+      } else {
+        unique.add(candidate);
+      }
     }
 
     final fetcher = fetch ?? DownloadService.instance.fetchBytesForSnapshot;
     final assets = <SnapshotAsset>[];
     var totalBytes = 0;
-    var missing = 0;
 
     for (var start = 0; start < unique.length; start += _fetchConcurrency) {
       final end = min(start + _fetchConcurrency, unique.length);
@@ -291,6 +338,8 @@ class OfflineSnapshotService {
 
     final targetDirectory =
         directory ?? await DownloadService.resolveDownloadDirectory();
+    if (directory == null)
+      await DownloadService.instance.sweepStaleDownloadFiles();
     final reservation = DownloadService.reserveAvailableDownload(
       directory: targetDirectory,
       fileName: snapshot.fileName,
