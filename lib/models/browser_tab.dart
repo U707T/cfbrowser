@@ -22,6 +22,7 @@ class BrowserTab {
     required this.updatedAt,
     this.isPrivate = false,
     this.isPopup = false,
+    this.pinned = false,
     this.desktopMode = false,
     this.scrollY = 0,
   });
@@ -46,6 +47,9 @@ class BrowserTab {
   /// OAuth/支付弹窗的 URL 常带一次性 `code`/`state`，关闭后不应被当成普通
   /// 标签恢复。
   final bool isPopup;
+
+  /// 固定标签：始终排在标签列表最前，且「全部关闭/关闭其它」时保留。
+  final bool pinned;
 
   /// 桌面版网站（覆盖 User-Agent）。
   final bool desktopMode;
@@ -82,6 +86,7 @@ class BrowserTab {
     DateTime? updatedAt,
     bool? isPrivate,
     bool? isPopup,
+    bool? pinned,
     bool? desktopMode,
     double? scrollY,
   }) {
@@ -94,6 +99,7 @@ class BrowserTab {
       updatedAt: updatedAt ?? this.updatedAt,
       isPrivate: isPrivate ?? this.isPrivate,
       isPopup: isPopup ?? this.isPopup,
+      pinned: pinned ?? this.pinned,
       desktopMode: desktopMode ?? this.desktopMode,
       scrollY: scrollY ?? this.scrollY,
     );
@@ -109,6 +115,7 @@ class BrowserTab {
       'updatedAt': updatedAt.toIso8601String(),
       'isPrivate': isPrivate,
       'isPopup': isPopup,
+      'pinned': pinned,
       'desktopMode': desktopMode,
       'scrollY': scrollY,
     };
@@ -151,6 +158,7 @@ class BrowserTab {
           DateTime.now(),
       isPrivate: json['isPrivate'] as bool? ?? false,
       isPopup: json['isPopup'] as bool? ?? false,
+      pinned: json['pinned'] as bool? ?? false,
       desktopMode: json['desktopMode'] as bool? ?? false,
       scrollY: _parseScrollY(json['scrollY']),
     );

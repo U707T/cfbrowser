@@ -23,6 +23,7 @@ import '../services/browser/browser_webview_tuning.dart';
 import '../services/browser/offline_snapshot.dart';
 import '../services/browser/scroll_restore_gate.dart';
 import '../services/browser/site_acceleration_toggle.dart';
+import '../services/browser/web_page_ai_service.dart';
 import '../services/network/doh/network_settings_service.dart';
 import '../services/navigation/app_route_observer.dart';
 import '../utils/frame_jank_monitor.dart';
@@ -37,6 +38,7 @@ import '../services/startup/forum_bootstrap.dart';
 import '../services/webview_settings.dart';
 import '../services/windows_webview_environment_service.dart';
 import '../widgets/browser/browser_tabs_sheet.dart';
+import '../widgets/browser/web_page_ai_sheet.dart';
 import '../widgets/common/app_link_confirm_dialog.dart';
 import '../providers/web_bookmark_provider.dart';
 import '../providers/web_history_provider.dart';
@@ -48,6 +50,7 @@ import '../l10n/s.dart';
 import '../utils/dialog_utils.dart';
 import 'bookmark_list_page.dart';
 import 'download_list_page.dart';
+import 'browser_data_page.dart';
 import 'my_browser_page.dart';
 import 'network_settings_page/network_settings_page.dart';
 
@@ -1061,6 +1064,39 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                         Icon(Symbols.download_rounded),
                         SizedBox(width: 8),
                         Text('下载'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'clear_data',
+                    child: Row(
+                      children: [
+                        Icon(Symbols.delete_sweep_rounded),
+                        SizedBox(width: 8),
+                        Text('清除浏览数据'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuDivider(),
+                  PopupMenuItem(
+                    value: 'translate_page',
+                    enabled: BrowserUrl.isWebUrl(_currentUrl),
+                    child: const Row(
+                      children: [
+                        Icon(Symbols.translate_rounded),
+                        SizedBox(width: 8),
+                        Text('翻译网页'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'summarize_page',
+                    enabled: BrowserUrl.isWebUrl(_currentUrl),
+                    child: const Row(
+                      children: [
+                        Icon(Symbols.summarize_rounded),
+                        SizedBox(width: 8),
+                        Text('总结网页'),
                       ],
                     ),
                   ),
@@ -2412,6 +2448,39 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     return null;
   }
 
+  /// 提取当前网页正文并打开 AI 翻译/总结面板。
+  ///
+  /// 只读取可见文本，不上传页面 HTML；正文为空（登录墙、还没加载完）时
+  /// 直接提示，避免给模型送一段空白。
+  Future<void> _runPageAi(WebPageAiMode mode) async {
+    final controller = _controller;
+    if (controller == null || !BrowserUrl.isWebUrl(_currentUrl)) {
+      ToastService.showInfo('当前页面没有可处理的网页正文');
+      return;
+    }
+    try {
+      final raw = await controller.evaluateJavascript(
+        source: WebPageAiService.extractPageTextScript,
+      );
+      final text = raw is String ? raw : raw?.toString() ?? '';
+      if (!mounted) return;
+      if (WebPageAiService.normalizePageText(text).isEmpty) {
+        ToastService.showInfo('没有取到网页正文，可能这个页面需要登录或还没加载完');
+        return;
+      }
+      await showWebPageAiSheet(
+        context,
+        mode: mode,
+        pageUrl: _currentUrl,
+        pageTitle: _currentTitle,
+        pageText: text,
+      );
+    } catch (e) {
+      debugPrint('[WebViewPage] 提取网页正文失败: $e');
+      if (mounted) ToastService.showError('无法读取网页正文，请稍后重试');
+    }
+  }
+
   void _handleMenuAction(String action) {
     switch (action) {
       case 'new_tab':
@@ -2463,6 +2532,18 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
         break;
       case 'downloads':
         DownloadListPage.navigateTo();
+        break;
+      case 'clear_data':
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const BrowserDataPage()),
+        );
+        break;
+      case 'translate_page':
+        unawaited(_runPageAi(WebPageAiMode.translate));
+        break;
+      case 'summarize_page':
+        unawaited(_runPageAi(WebPageAiMode.summarize));
         break;
       case 'copy_url':
         _copyUrl();

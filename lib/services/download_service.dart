@@ -136,6 +136,9 @@ class DownloadService {
 
   Future<int> _doSweepStaleDownloadFiles() async {
     try {
+      // 暂停中的下载占着临时文件等续传：启动清扫必须放过它们，否则
+      // 「暂停 → 杀进程 → 再打开」就再也接不上了。
+      await _protectPausedDownloads();
       final directory = await resolveDownloadDirectory();
       final removed = await sweepStaleDownloadFilesIn(directory);
       // 下载页首次打开时取走，给一条可关闭的「已清理 N 个残留」提示（B4）。
@@ -144,6 +147,32 @@ class DownloadService {
     } catch (e) {
       debugPrint('[DownloadService] 清扫下载残留失败: $e');
       return 0;
+    }
+  }
+
+  /// 把暂停下载的临时文件登记为活动路径，避免被启动清扫删掉。
+  Future<void> _protectPausedDownloads() async {
+    try {
+      final prefs = _prefs ??= await SharedPreferences.getInstance();
+      final raw = prefs.getString('download_items');
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return;
+      for (final item in decoded) {
+        if (item is! Map) continue;
+        if (item['status'] != 'paused') continue;
+        final temporaryPath = item['temporaryPath'];
+        if (temporaryPath is String && temporaryPath.isNotEmpty) {
+          _activePaths.add(p.normalize(temporaryPath));
+        }
+        // 占位文件（最终文件名）也要保留：续传成功后直接 rename 覆盖它。
+        final savePath = item['savePath'];
+        if (savePath is String && savePath.isNotEmpty) {
+          _activePaths.add(p.normalize(savePath));
+        }
+      }
+    } catch (e) {
+      debugPrint('[DownloadService] 读取暂停下载失败: $e');
     }
   }
 
@@ -198,22 +227,40 @@ class DownloadService {
   ///
   /// [expectedSize] 是调用方（WebView 下载回调）已知的 Content-Length；
   /// 小于分段阈值时直接走单连接，省掉一次 Range 探测。
+  ///
+  /// [resumeFrom] > 0 时表示「继续上次暂停的下载」：只发 Range 请求、追加写入
+  /// 同一临时文件，不再走分段。服务端不支持 Range 时自动从头重下。
+  ///
+  /// [shouldKeepTemporary] 在取消时求值：返回 true 表示这次取消是「暂停」，
+  /// 保留占位文件与临时文件等待续传，而不是按失败清理。
   Future<void> download({
     required String url,
     required DownloadReservation reservation,
     required void Function(int received, int total) onProgress,
     CancelToken? cancelToken,
     int? expectedSize,
+    int resumeFrom = 0,
+    bool Function()? shouldKeepTemporary,
   }) async {
     try {
       if (!_initialized) initialize();
-      await _downloadWithFallback(
-        url: url,
-        reservation: reservation,
-        onProgress: onProgress,
-        cancelToken: cancelToken,
-        expectedSize: expectedSize,
-      );
+      if (resumeFrom > 0) {
+        await _downloadResumable(
+          url: url,
+          temporaryPath: reservation.temporaryPath,
+          resumeFrom: resumeFrom,
+          onProgress: onProgress,
+          cancelToken: cancelToken,
+        );
+      } else {
+        await _downloadWithFallback(
+          url: url,
+          reservation: reservation,
+          onProgress: onProgress,
+          cancelToken: cancelToken,
+          expectedSize: expectedSize,
+        );
+      }
       // 下载尾段与「取消」按钮可能同时到达；以取消为准，不要留下已完成文件。
       if (cancelToken?.isCancelled == true) {
         throw DioException(
@@ -224,13 +271,100 @@ class DownloadService {
       }
       await reservation.commit();
     } catch (error, stackTrace) {
-      try {
-        await reservation.release();
-      } catch (cleanupError) {
-        debugPrint('[DownloadService] 清理失败: $cleanupError');
+      final paused =
+          error is DioException &&
+          error.type == DioExceptionType.cancel &&
+          (shouldKeepTemporary?.call() ?? false);
+      if (!paused) {
+        try {
+          await reservation.release();
+        } catch (cleanupError) {
+          debugPrint('[DownloadService] 清理失败: $cleanupError');
+        }
       }
       Error.throwWithStackTrace(error, stackTrace);
     }
+  }
+
+  /// 断点续传的单连接实现：Range 请求 + 追加写入临时文件。
+  ///
+  /// 服务端返回 200（不支持 Range）时先把临时文件截断，再从头写入；这样
+  /// 「继续」在极端情况下退化成重新下载，而不是拼出坏文件。
+  Future<void> _downloadResumable({
+    required String url,
+    required String temporaryPath,
+    required int resumeFrom,
+    required void Function(int received, int total) onProgress,
+    CancelToken? cancelToken,
+  }) async {
+    final response = await _dio.get<ResponseBody>(
+      url,
+      cancelToken: cancelToken,
+      options: Options(
+        responseType: ResponseType.stream,
+        headers: {'Range': 'bytes=$resumeFrom-', 'Accept-Encoding': 'identity'},
+        extra: const {'skipCsrf': true, 'skipAuthCheck': true},
+        validateStatus: (code) => code != null && code >= 200 && code < 400,
+        receiveTimeout: const Duration(minutes: 3),
+      ),
+    );
+    final body = response.data;
+    if (body == null) {
+      throw StateError('续传响应为空');
+    }
+
+    final resumed = response.statusCode == 206;
+    var start = resumed ? resumeFrom : 0;
+    final file = File(temporaryPath);
+    if (!await file.exists()) {
+      await file.create(recursive: true);
+    }
+    // 临时文件长度与记录的续传位置不一致（上次清理/写盘失败）时从头来，
+    // 否则拼出来的文件会有空洞或重复字节。
+    if (start > 0 && await file.length() != start) {
+      start = 0;
+    }
+    final total = _resumeTotalBytes(response, start, resumed);
+    final raf = await file.open(
+      mode: start > 0 ? FileMode.append : FileMode.write,
+    );
+    var written = 0;
+    try {
+      onProgress(start, total);
+      await for (final chunk in body.stream) {
+        if (chunk.isEmpty) continue;
+        await raf.writeFrom(chunk);
+        written += chunk.length;
+        onProgress(start + written, total);
+      }
+      await raf.flush();
+    } finally {
+      await raf.close();
+    }
+    if (total > 0 && start + written != total) {
+      throw StateError('续传字节数与 Content-Length 不一致');
+    }
+  }
+
+  /// 续传响应的文件总长度：206 用 `Content-Range` 的总数，200 用
+  /// `Content-Length`（此时按从 0 开始计算）。
+  static int _resumeTotalBytes(
+    Response<ResponseBody> response,
+    int start,
+    bool resumed,
+  ) {
+    if (resumed) {
+      final contentRange = response.headers.value('content-range');
+      if (contentRange != null) {
+        final match = RegExp(r'/\s*(\d+)\s*$').firstMatch(contentRange);
+        final total = match == null ? null : int.tryParse(match.group(1)!);
+        if (total != null && total > 0) return total;
+      }
+    }
+    final length = response.headers.value('content-length');
+    final parsed = length == null ? null : int.tryParse(length);
+    if (parsed != null && parsed > 0) return start + parsed;
+    return 0;
   }
 
   Future<void> _downloadWithFallback({
@@ -619,6 +753,41 @@ class DownloadService {
       4,
       (_) => random.nextInt(0x100000000).toRadixString(16).padLeft(8, '0'),
     ).join();
+  }
+
+  /// 接管一份已存在的占位与临时文件（暂停后续传用）。
+  ///
+  /// 会重写占位标记，保证 [DownloadReservation.release] 仍能识别并删除
+  /// 自己的文件；文件缺失时抛异常，由调用方退回普通重新下载。
+  static DownloadReservation adoptReservation({
+    required String savePath,
+    required String temporaryPath,
+  }) {
+    final reservedFile = File(savePath);
+    final temporaryFile = File(temporaryPath);
+    if (!reservedFile.existsSync() || !temporaryFile.existsSync()) {
+      throw StateError('续传文件已不存在');
+    }
+    final marker = 'fluxdo-reservation-${_randomToken()}';
+    reservedFile.writeAsStringSync(marker, flush: true);
+    _activePaths.addAll([
+      p.normalize(reservedFile.path),
+      p.normalize(temporaryFile.path),
+    ]);
+    return DownloadReservation._(
+      requestedFileName: savedName(savePath),
+      reservationMarker: marker,
+      reservedFile: reservedFile,
+      temporaryFile: temporaryFile,
+    );
+  }
+
+  /// 去掉自动追加的 `(1)` 序号，还原用户看到的文件名。
+  static String savedName(String path) {
+    final name = p.basename(path);
+    final match = RegExp(r'^(.*) \(\d+\)(\.[^.]*)?$').firstMatch(name);
+    if (match == null) return name;
+    return '${match.group(1)}${match.group(2) ?? ''}';
   }
 }
 

@@ -258,8 +258,11 @@ class _DownloadListPageState extends ConsumerState<DownloadListPage> {
       case DownloadItemStatus.failed:
         ref.read(downloadProvider.notifier).retry(item);
         break;
+      case DownloadItemStatus.paused:
+        ref.read(downloadProvider.notifier).resume(item);
+        break;
       case DownloadItemStatus.downloading:
-        ref.read(downloadProvider.notifier).cancel(item.id);
+        ref.read(downloadProvider.notifier).pause(item.id);
         break;
     }
   }
@@ -500,11 +503,24 @@ class _DownloadCard extends StatelessWidget {
                       ),
                     ],
                   ),
-                  if (item.status == DownloadItemStatus.downloading) ...[
+                  if (item.status == DownloadItemStatus.downloading ||
+                      item.status == DownloadItemStatus.paused) ...[
                     const SizedBox(height: 8),
                     M3eLinearProgress(
                       value: item.progress > 0 ? item.progress : null,
                       trackColor: theme.colorScheme.surfaceContainerHighest,
+                    ),
+                  ],
+                  if (item.status == DownloadItemStatus.paused) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      item.receivedBytes > 0
+                          ? '已下载 ${_formatSize(item.receivedBytes)}，点按继续'
+                          : '点按继续下载',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                        fontSize: 11,
+                      ),
                     ),
                   ],
                   // B2：失败原因落库后显示在失败项下方；重试会新建记录自然清空。
@@ -540,6 +556,8 @@ class _DownloadCard extends StatelessWidget {
     switch (item.status) {
       case DownloadItemStatus.downloading:
         return Colors.blue;
+      case DownloadItemStatus.paused:
+        return Colors.orange;
       case DownloadItemStatus.completed:
         return Colors.teal;
       case DownloadItemStatus.failed:
@@ -551,6 +569,8 @@ class _DownloadCard extends StatelessWidget {
     switch (item.status) {
       case DownloadItemStatus.downloading:
         return Symbols.downloading_rounded;
+      case DownloadItemStatus.paused:
+        return Symbols.pause_circle_rounded;
       case DownloadItemStatus.completed:
         return Symbols.download_done_rounded;
       case DownloadItemStatus.failed:
@@ -561,7 +581,9 @@ class _DownloadCard extends StatelessWidget {
   IconData get _trailingIcon {
     switch (item.status) {
       case DownloadItemStatus.downloading:
-        return Symbols.close_rounded;
+        return Symbols.pause_rounded;
+      case DownloadItemStatus.paused:
+        return Symbols.play_arrow_rounded;
       case DownloadItemStatus.completed:
         return Symbols.open_in_new_rounded;
       case DownloadItemStatus.failed:
@@ -573,6 +595,8 @@ class _DownloadCard extends StatelessWidget {
     switch (item.status) {
       case DownloadItemStatus.downloading:
         return context.l10n.myBrowser_downloading;
+      case DownloadItemStatus.paused:
+        return '已暂停';
       case DownloadItemStatus.completed:
         return context.l10n.myBrowser_downloadComplete;
       case DownloadItemStatus.failed:

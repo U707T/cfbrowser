@@ -199,6 +199,32 @@ void main() {
       expect(notifier.state, isEmpty);
     });
 
+    test('取消暂停中的下载会清掉临时文件与记录', () async {
+      final temp = File(p.join(dir.path, '.fluxdo-download-abc.part'))
+        ..writeAsStringSync('partial');
+      final placeholder = File(p.join(dir.path, 'paused.pdf'))
+        ..writeAsStringSync(
+          'fluxdo-reservation-0123456789abcdef0123456789abcdef',
+        );
+      final notifier = await _notifierWith([
+        {
+          ..._itemJson(id: 'paused', savePath: placeholder.path),
+          'status': 'paused',
+          'progress': 0.4,
+          'temporaryPath': temp.path,
+          'receivedBytes': 4,
+        },
+      ]);
+
+      notifier.cancel('paused');
+      // 清理是异步的，给它一个事件循环。
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      expect(notifier.state, isEmpty);
+      expect(temp.existsSync(), isFalse);
+      expect(placeholder.existsSync(), isFalse);
+    });
+
     test('清记录保留文件，显式删除只影响指定文件', () async {
       final a = File(p.join(dir.path, 'a.pdf'))..writeAsStringSync('a');
       final b = File(p.join(dir.path, 'b.pdf'))..writeAsStringSync('b');

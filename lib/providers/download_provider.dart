@@ -14,6 +14,7 @@ import '../models/download_item.dart';
 import '../pages/download_list_page.dart';
 import '../services/download/download_failure_summary.dart';
 import '../services/download_service.dart';
+import '../services/local_notification_service.dart';
 import '../services/toast_service.dart';
 import '../l10n/s.dart';
 import 'theme_provider.dart'; // sharedPreferencesProvider
@@ -28,6 +29,12 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
   /// 正在进行中的下载 CancelToken，key = item.id
   final Map<String, CancelToken> _cancelTokens = {};
 
+  /// 正在被「暂停」的下载：取消到达时据此保留临时文件而不是按失败清理。
+  final Set<String> _pausing = <String>{};
+
+  /// 每个下载已写入的字节数，暂停时写成记录的续传起点。
+  final Map<String, int> _receivedBytes = {};
+
   /// 同一微秒内连续发起两条下载时的自增序号，保证 id 不撞。
   int _idSeq = 0;
 
@@ -35,6 +42,10 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
   /// 下载页会反复重建整份列表，进度 Toast 也会在同一帧收到多次通知。
   final Map<String, int> _lastProgressPublishMicros = {};
   static const int _progressPublishIntervalMicros = 100000;
+
+  /// 系统通知进度的节流时间戳（key = item.id），比 UI 更稀疏。
+  final Map<String, int> _lastNoticePublishMicros = {};
+  static const int _noticePublishIntervalMicros = 1000000;
 
   DownloadNotifier(this._prefs) : super(_load(_prefs)) {
     _reconcileInterruptedDownloads();
@@ -228,7 +239,9 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
         reservation: reservation,
         cancelToken: cancelToken,
         expectedSize: contentLength,
+        shouldKeepTemporary: () => _pausing.contains(id),
         onProgress: (received, total) {
+          _receivedBytes[id] = received;
           final progress = total > 0 ? received / total : -1.0;
           final now = DateTime.now().microsecondsSinceEpoch;
           final last = _lastProgressPublishMicros[id];
@@ -239,6 +252,11 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
           }
           _lastProgressPublishMicros[id] = now;
           toastHandle.updateProgress(progress);
+          _publishDownloadNotice(
+            id: id,
+            fileName: actualFileName,
+            progress: progress,
+          );
           _updateItem(
             id,
             progress: total > 0 ? received / total : 0.0,
@@ -252,6 +270,13 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
         progress: 1.0,
         fileModifiedAt: _fileModifiedOrNull(savePath),
       );
+      unawaited(
+        LocalNotificationService().showBrowserDownloadComplete(
+          notificationId:
+              LocalNotificationService.browserDownloadNotificationId(id),
+          fileName: actualFileName,
+        ),
+      );
       // 进度 Toast 原位变成完成提示，带"查看"按钮跳转下载列表
       toastHandle.complete(
         S.current.myBrowser_downloadComplete,
@@ -260,42 +285,107 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
         onAction: () => DownloadListPage.navigateTo(highlightItemId: id),
       );
     } on DioException catch (e) {
-      await _releaseQuietly(reservation);
-      if (e.type == DioExceptionType.cancel) {
-        // 用户主动取消：直接收起，不当失败提示
-        toastHandle.dismiss();
-        debugPrint('[DownloadProvider] 下载已取消: $actualFileName');
-      } else {
-        debugPrint('[DownloadProvider] 下载失败: $e');
-        _updateItem(
-          id,
-          status: DownloadItemStatus.failed,
-          error: DownloadFailureSummary.describe(e),
-          updateError: true,
-        );
-        // 原位变色，避免退场动画期间又插入一条导致同屏两条
-        toastHandle.complete(
-          S.current.myBrowser_downloadFailed,
-          type: ToastType.error,
-        );
-      }
-    } catch (e) {
-      await _releaseQuietly(reservation);
-      debugPrint('[DownloadProvider] 下载异常: $e');
-      _updateItem(
-        id,
-        status: DownloadItemStatus.failed,
-        error: DownloadFailureSummary.describe(e),
-        updateError: true,
+      await _onTransferError(
+        id: id,
+        fileName: actualFileName,
+        error: e,
+        reservation: reservation,
+        toastHandle: toastHandle,
+        expectedSize: contentLength,
       );
-      toastHandle.complete(
-        S.current.myBrowser_downloadFailed,
-        type: ToastType.error,
+    } catch (e) {
+      await _onTransferError(
+        id: id,
+        fileName: actualFileName,
+        error: e,
+        reservation: reservation,
+        toastHandle: toastHandle,
+        expectedSize: contentLength,
       );
     } finally {
       _cancelTokens.remove(id);
       _lastProgressPublishMicros.remove(id);
+      _receivedBytes.remove(id);
+      _pausing.remove(id);
     }
+  }
+
+  /// 统一的下载异常处理：暂停 / 取消 / 失败三条分支。
+  Future<void> _onTransferError({
+    required String id,
+    required String fileName,
+    required Object error,
+    required DownloadReservation reservation,
+    required DownloadToastHandle toastHandle,
+    int? expectedSize,
+  }) async {
+    final cancelled =
+        error is DioException && error.type == DioExceptionType.cancel;
+    if (cancelled && _pausing.remove(id)) {
+      // 暂停：保留占位与临时文件，记录已写入字节数供续传。
+      toastHandle.dismiss();
+      final received = _receivedBytes[id] ?? 0;
+      _updateItem(
+        id,
+        status: DownloadItemStatus.paused,
+        progress: expectedSize != null && expectedSize > 0
+            ? received / expectedSize
+            : 0,
+        receivedBytes: received,
+        temporaryPath: reservation.temporaryPath,
+      );
+      unawaited(
+        LocalNotificationService().cancelBrowserDownloadNotice(
+          LocalNotificationService.browserDownloadNotificationId(id),
+        ),
+      );
+      debugPrint('[DownloadProvider] 下载已暂停: $fileName');
+      return;
+    }
+    await _releaseQuietly(reservation);
+    if (cancelled) {
+      toastHandle.dismiss();
+      unawaited(
+        LocalNotificationService().cancelBrowserDownloadNotice(
+          LocalNotificationService.browserDownloadNotificationId(id),
+        ),
+      );
+      debugPrint('[DownloadProvider] 下载已取消: $fileName');
+      return;
+    }
+    debugPrint('[DownloadProvider] 下载失败: $error');
+    _updateItem(
+      id,
+      status: DownloadItemStatus.failed,
+      error: DownloadFailureSummary.describe(error),
+      updateError: true,
+    );
+    toastHandle.complete(
+      S.current.myBrowser_downloadFailed,
+      type: ToastType.error,
+    );
+  }
+
+  /// 刷新系统通知里的下载进度（约 1 秒一次，避免频繁跨平台调用）。
+  void _publishDownloadNotice({
+    required String id,
+    required String fileName,
+    required double progress,
+  }) {
+    final now = DateTime.now().microsecondsSinceEpoch;
+    final last = _lastNoticePublishMicros[id];
+    if (last != null && now - last < _noticePublishIntervalMicros) return;
+    _lastNoticePublishMicros[id] = now;
+    unawaited(
+      LocalNotificationService().showBrowserDownloadProgress(
+        notificationId: LocalNotificationService.browserDownloadNotificationId(
+          id,
+        ),
+        fileName: fileName,
+        progress: progress < 0 ? 0 : (progress * 100).round(),
+        indeterminate: progress < 0,
+      ),
+    );
   }
 
   Future<void> _releaseQuietly(DownloadReservation reservation) async {
@@ -325,6 +415,16 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
 
   /// 取消下载
   void cancel(String id) {
+    // 已暂停的记录没有在途请求，直接丢弃临时文件并移除记录。
+    final paused = state
+        .where(
+          (item) => item.id == id && item.status == DownloadItemStatus.paused,
+        )
+        .toList();
+    if (paused.isNotEmpty) {
+      removeById(id);
+      return;
+    }
     // 只对仍在下载、且确实持有取消令牌的记录生效。下载刚完成时列表可能
     // 还显示上一帧的「下载中」，此时点取消不能把已完成记录改成失败。
     if (!_cancelTokens.containsKey(id)) return;
@@ -344,6 +444,140 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     );
   }
 
+  /// 暂停进行中的下载，保留已下载的部分供续传。
+  void pause(String id) {
+    if (!_cancelTokens.containsKey(id)) return;
+    if (!state.any(
+      (item) => item.id == id && item.status == DownloadItemStatus.downloading,
+    )) {
+      return;
+    }
+    _pausing.add(id);
+    _cancelTokens[id]?.cancel();
+  }
+
+  /// 继续一个已暂停的下载。
+  ///
+  /// 用 Range 从已写入的字节数续传；临时文件被系统清理时退回重新下载，
+  /// 不会把不完整的数据冒充成完成文件。
+  Future<void> resume(DownloadItem item) async {
+    if (!item.canResume) return;
+    final id = item.id;
+    if (!state.any(
+      (entry) => entry.id == id && entry.status == DownloadItemStatus.paused,
+    )) {
+      return;
+    }
+
+    DownloadReservation reservation;
+    try {
+      reservation = DownloadService.adoptReservation(
+        savePath: item.savePath,
+        temporaryPath: item.temporaryPath!,
+      );
+    } catch (e) {
+      debugPrint('[DownloadProvider] 续传文件不可用，重新下载: $e');
+      removeById(id);
+      await startDownload(
+        url: item.url,
+        suggestedFilename: item.fileName,
+        mimeType: item.mimeType,
+      );
+      return;
+    }
+
+    final cancelToken = CancelToken();
+    _cancelTokens[id] = cancelToken;
+    _receivedBytes[id] = item.receivedBytes;
+    _updateItem(id, status: DownloadItemStatus.downloading);
+    final toastHandle = ToastService.showDownload(item.fileName);
+    try {
+      await DownloadService.instance.download(
+        url: item.url,
+        reservation: reservation,
+        cancelToken: cancelToken,
+        resumeFrom: item.receivedBytes,
+        expectedSize: item.fileSize > 0 ? item.fileSize : null,
+        shouldKeepTemporary: () => _pausing.contains(id),
+        onProgress: (received, total) {
+          _receivedBytes[id] = received;
+          final progress = total > 0 ? received / total : -1.0;
+          final now = DateTime.now().microsecondsSinceEpoch;
+          final last = _lastProgressPublishMicros[id];
+          if (last != null &&
+              now - last < _progressPublishIntervalMicros &&
+              progress < 1.0) {
+            return;
+          }
+          _lastProgressPublishMicros[id] = now;
+          toastHandle.updateProgress(progress);
+          _publishDownloadNotice(
+            id: id,
+            fileName: item.fileName,
+            progress: progress,
+          );
+          _updateItem(
+            id,
+            progress: total > 0 ? received / total : 0.0,
+            fileSize: total > 0 ? total : null,
+          );
+        },
+      );
+      _updateItem(
+        id,
+        status: DownloadItemStatus.completed,
+        progress: 1.0,
+        fileModifiedAt: _fileModifiedOrNull(item.savePath),
+      );
+      unawaited(
+        LocalNotificationService().showBrowserDownloadComplete(
+          notificationId:
+              LocalNotificationService.browserDownloadNotificationId(id),
+          fileName: item.fileName,
+        ),
+      );
+      toastHandle.complete(
+        S.current.myBrowser_downloadComplete,
+        duration: const Duration(seconds: 5),
+        actionLabel: S.current.myBrowser_viewDownload,
+        onAction: () => DownloadListPage.navigateTo(highlightItemId: id),
+      );
+    } catch (error) {
+      await _onTransferError(
+        id: id,
+        fileName: item.fileName,
+        error: error,
+        reservation: reservation,
+        toastHandle: toastHandle,
+        expectedSize: item.fileSize > 0 ? item.fileSize : null,
+      );
+    } finally {
+      _cancelTokens.remove(id);
+      _lastProgressPublishMicros.remove(id);
+      _receivedBytes.remove(id);
+      _pausing.remove(id);
+    }
+  }
+
+  /// 丢弃暂停下载残留的临时文件与占位文件。
+  Future<void> _discardPaused(DownloadItem item) async {
+    final temporaryPath = item.temporaryPath;
+    if (temporaryPath == null) return;
+    try {
+      final reservation = DownloadService.adoptReservation(
+        savePath: item.savePath,
+        temporaryPath: temporaryPath,
+      );
+      await reservation.release();
+    } catch (e) {
+      debugPrint('[DownloadProvider] 清理暂停下载失败: $e');
+      try {
+        final temporary = File(temporaryPath);
+        if (await temporary.exists()) await temporary.delete();
+      } catch (_) {}
+    }
+  }
+
   /// 移除记录；已完成文件保留，正在下载的临时文件由取消流程清理。
   ///
   /// 找不到这条记录就直接返回：不能拿 `state.first` 顶替，否则连点重试时
@@ -353,6 +587,10 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     _cancelTokens.remove(id);
     final index = state.indexWhere((e) => e.id == id);
     if (index < 0) return;
+    final removed = state[index];
+    if (removed.status == DownloadItemStatus.paused) {
+      unawaited(_discardPaused(removed));
+    }
     state = state.where((e) => e.id != id).toList();
     _save();
   }
@@ -408,6 +646,8 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     int? fileSize,
     String? error,
     DateTime? fileModifiedAt,
+    String? temporaryPath,
+    int? receivedBytes,
     bool updateError = false,
   }) {
     state = [
@@ -421,6 +661,8 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
               progress: progress,
               fileSize: fileSize,
               fileModifiedAt: fileModifiedAt,
+              temporaryPath: temporaryPath,
+              receivedBytes: receivedBytes,
             ),
             error,
             updateError,
@@ -429,7 +671,12 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
           item,
     ];
     // 只在状态变更、文件名更新或失败原因更新时持久化，避免进度更新频繁写入
-    if (status != null || fileName != null || updateError) _save();
+    if (status != null ||
+        fileName != null ||
+        updateError ||
+        temporaryPath != null) {
+      _save();
+    }
   }
 
   static DownloadItem _withOptionalError(

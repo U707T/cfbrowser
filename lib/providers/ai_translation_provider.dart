@@ -2,6 +2,7 @@ import 'package:ai_model_manager/ai_model_manager.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../services/ai_translation_service.dart';
+import '../services/browser/web_page_ai_service.dart';
 import 'ai_post_review_provider.dart';
 import 'locale_provider.dart';
 import 'preferences_provider.dart';
@@ -52,4 +53,10 @@ final aiTranslationSelectedModelProvider =
 final aiTranslationServiceProvider = Provider<AiTranslationService>((ref) {
   final chatService = ref.watch(aiChatServiceProvider);
   return AiTranslationService(chatService: chatService);
+});
+
+/// 网页翻译 / 网页总结用的服务，与帖子翻译共用同一个 AI 客户端。
+final webPageAiServiceProvider = Provider<WebPageAiService>((ref) {
+  final chatService = ref.watch(aiChatServiceProvider);
+  return WebPageAiService(chatService);
 });

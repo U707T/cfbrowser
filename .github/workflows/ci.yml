@@ -63,7 +63,9 @@ jobs:
         run: |
           flutter test --no-pub \
             test/models/browser_tab_test.dart \
+            test/models/download_item_test.dart \
             test/services/browser*_test.dart \
+            test/services/web_page_ai_service_test.dart \
             test/widgets/browser_tabs_sheet_test.dart \
             test/services/site_acceleration_toggle_test.dart \
             test/services/offline_snapshot_test.dart \

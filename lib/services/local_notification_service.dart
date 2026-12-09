@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+
 import '../l10n/s.dart';
 import '../pages/chat/channel/chat_channel_page.dart';
 import '../pages/topic_detail_page/topic_detail_page.dart';
@@ -15,11 +16,13 @@ const String _apkUpdateChannelId = 'apk_update';
 
 /// 本地系统通知服务
 class LocalNotificationService {
-  static final LocalNotificationService _instance = LocalNotificationService._internal();
+  static final LocalNotificationService _instance =
+      LocalNotificationService._internal();
   factory LocalNotificationService() => _instance;
   LocalNotificationService._internal();
 
-  final FlutterLocalNotificationsPlugin _plugin = FlutterLocalNotificationsPlugin();
+  final FlutterLocalNotificationsPlugin _plugin =
+      FlutterLocalNotificationsPlugin();
   bool _initialized = false;
   bool _permissionGranted = false;
 
@@ -27,13 +30,17 @@ class LocalNotificationService {
   Future<void> initialize() async {
     if (_initialized) return;
 
-    const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
+    const androidSettings = AndroidInitializationSettings(
+      '@mipmap/ic_launcher',
+    );
     const darwinSettings = DarwinInitializationSettings(
       requestAlertPermission: true,
       requestBadgePermission: true,
       requestSoundPermission: true,
     );
-    const linuxSettings = LinuxInitializationSettings(defaultActionName: 'Open');
+    const linuxSettings = LinuxInitializationSettings(
+      defaultActionName: 'Open',
+    );
     const windowsSettings = WindowsInitializationSettings(
       appName: 'FluxDO',
       appUserModelId: 'Com.FluxDO.FluxDO',
@@ -54,7 +61,7 @@ class LocalNotificationService {
     );
     _initialized = true;
     debugPrint('[LocalNotification] 初始化完成');
-    
+
     // 请求通知权限 (Android 13+)
     await _requestPermission();
   }
@@ -106,16 +113,16 @@ class LocalNotificationService {
       openNotificationPage(context, page);
       return;
     }
-    navigatorKey.currentState?.push(
-      MaterialPageRoute(builder: (_) => page),
-    );
+    navigatorKey.currentState?.push(MaterialPageRoute(builder: (_) => page));
   }
 
   /// 请求通知权限
   Future<void> _requestPermission() async {
     // Android 平台请求权限
-    final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
-        AndroidFlutterLocalNotificationsPlugin>();
+    final androidPlugin = _plugin
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >();
     if (androidPlugin != null) {
       final granted = await androidPlugin.requestNotificationsPermission();
       _permissionGranted = granted ?? false;
@@ -162,8 +169,9 @@ class LocalNotificationService {
       windows: const WindowsNotificationDetails(),
     );
 
-    final notificationId = id ?? DateTime.now().millisecondsSinceEpoch.remainder(100000);
-    
+    final notificationId =
+        id ?? DateTime.now().millisecondsSinceEpoch.remainder(100000);
+
     // 构建 payload 用于点击回调:私信用 message: 前缀,走私信自己的
     // 平行视界栈,不能跟普通话题共用 topic: 前缀(否则左栏会显示信息流)。
     // chat 通知用 chat: 前缀直达聊天窗。
@@ -176,8 +184,14 @@ class LocalNotificationService {
           ? '$prefix:$topicId:$postNumber'
           : '$prefix:$topicId';
     }
-    
-    await _plugin.show(id: notificationId, title: title, body: body, notificationDetails: details, payload: payload);
+
+    await _plugin.show(
+      id: notificationId,
+      title: title,
+      body: body,
+      notificationDetails: details,
+      payload: payload,
+    );
     debugPrint('[LocalNotification] 已发送: $title, payload=$payload');
   }
 
@@ -256,4 +270,82 @@ class LocalNotificationService {
   Future<void> cancelNotification(int id) async {
     await _plugin.cancel(id: id);
   }
+
+  /// 浏览器下载进度通知：同一条通知原位刷新，不发声、不可单独关闭。
+  ///
+  /// [notificationId] 由下载记录 id 稳定映射而来，保证同一下载只有一条。
+  Future<void> showBrowserDownloadProgress({
+    required int notificationId,
+    required String fileName,
+    required int progress,
+    required bool indeterminate,
+  }) async {
+    if (!_initialized) {
+      await initialize();
+    }
+    if (!_permissionGranted) return;
+
+    final androidDetails = AndroidNotificationDetails(
+      _browserDownloadChannelId,
+      _browserDownloadChannelName,
+      channelDescription: '浏览器下载进度与完成提醒',
+      importance: Importance.low,
+      priority: Priority.low,
+      showProgress: true,
+      maxProgress: 100,
+      progress: progress.clamp(0, 100),
+      indeterminate: indeterminate,
+      ongoing: true,
+      onlyAlertOnce: true,
+      channelShowBadge: false,
+      playSound: false,
+      enableVibration: false,
+    );
+
+    await _plugin.show(
+      id: notificationId,
+      title: indeterminate ? '正在准备下载' : '正在下载',
+      body: fileName,
+      notificationDetails: NotificationDetails(android: androidDetails),
+    );
+  }
+
+  /// 浏览器下载完成：把进度通知替换成一次性可点击通知。
+  Future<void> showBrowserDownloadComplete({
+    required int notificationId,
+    required String fileName,
+  }) async {
+    if (!_initialized) {
+      await initialize();
+    }
+    if (!_permissionGranted) return;
+
+    final androidDetails = AndroidNotificationDetails(
+      _browserDownloadChannelId,
+      _browserDownloadChannelName,
+      channelDescription: '浏览器下载进度与完成提醒',
+      importance: Importance.defaultImportance,
+      priority: Priority.defaultPriority,
+      autoCancel: true,
+      onlyAlertOnce: true,
+    );
+
+    await _plugin.show(
+      id: notificationId,
+      title: '下载完成',
+      body: fileName,
+      notificationDetails: NotificationDetails(android: androidDetails),
+    );
+  }
+
+  /// 浏览器下载失败/暂停：收起该下载的通知。
+  Future<void> cancelBrowserDownloadNotice(int notificationId) =>
+      cancelNotification(notificationId);
+
+  /// 把下载记录 id 映射成稳定的通知 id（避开 APK 更新的 99001）。
+  static int browserDownloadNotificationId(String itemId) =>
+      200000 + (itemId.hashCode & 0x0FFFFFFF) % 100000;
 }
+
+const String _browserDownloadChannelId = 'browser_download';
+const String _browserDownloadChannelName = '浏览器下载';

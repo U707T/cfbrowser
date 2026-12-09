@@ -304,6 +304,67 @@ class BrowserTabsService {
     return value > 10000000 ? 10000000 : value;
   }
 
+  /// 切换标签的固定状态。
+  ///
+  /// 固定后标签始终排在列表最前，且「全部关闭」不会关掉它。
+  void setPinned(String id, bool pinned) {
+    final index = _indexOf(id);
+    if (index < 0) return;
+    final tab = tabs.value[index];
+    if (tab.pinned == pinned) return;
+    final list = <BrowserTab>[...tabs.value];
+    list[index] = tab.copyWith(pinned: pinned, updatedAt: DateTime.now());
+    _emit(_sorted(list));
+  }
+
+  /// 用户拖拽调整标签顺序。
+  ///
+  /// [newIndex] 与 Flutter `onReorderItem` 的语义一致：已经按「移除旧项后」
+  /// 的列表计算过，不要再自行做 `> oldIndex` 的位移修正。
+  /// 固定标签始终在前，所以只允许在同一分组内移动；跨分组拖动会被夹到
+  /// 当前分组边界，避免「固定的反而不固定」。
+  void moveTab(int oldIndex, int newIndex) {
+    final list = _sorted(tabs.value);
+    if (oldIndex < 0 || oldIndex >= list.length) return;
+    final target = newIndex.clamp(0, list.length - 1).toInt();
+    if (target == oldIndex) return;
+    final moving = list[oldIndex];
+    final pinnedCount = list.where((tab) => tab.pinned).length;
+    final withinPinned = target < pinnedCount;
+    if (moving.pinned != withinPinned) return;
+
+    final reordered = <BrowserTab>[...list];
+    reordered.removeAt(oldIndex);
+    reordered.insert(target, moving);
+    _emit(_sorted(reordered));
+  }
+
+  /// 关闭除 [id] 之外的标签，固定标签保留。
+  void closeOthers(String id) {
+    final kept = <BrowserTab>[
+      for (final tab in tabs.value)
+        if (tab.id == id || tab.pinned) tab,
+    ];
+    if (kept.length == tabs.value.length) return;
+    for (final tab in tabs.value) {
+      if (tab.id == id || tab.pinned) continue;
+      _rememberClosed(tab);
+    }
+    _emit(_sorted(kept));
+    if (!kept.any((tab) => tab.id == activeTabId.value)) {
+      activeTabId.value = kept.isEmpty ? null : kept.first.id;
+    }
+    _persist();
+  }
+
+  /// 固定标签在前，其余保持原有相对顺序。
+  static List<BrowserTab> _sorted(Iterable<BrowserTab> input) {
+    final list = <BrowserTab>[...input];
+    final pinned = list.where((tab) => tab.pinned).toList();
+    final rest = list.where((tab) => !tab.pinned).toList();
+    return <BrowserTab>[...pinned, ...rest];
+  }
+
   /// 记录一次页面导航，同时同步标签的 URL 级历史。
   ///
   /// [historyTraversal] 表示这次导航来自 WebView 自己的后退/前进，而不是

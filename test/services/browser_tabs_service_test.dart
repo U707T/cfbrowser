@@ -351,4 +351,60 @@ void main() {
     final reopened = service.reopenLastClosed()!;
     expect(reopened.scrollY, 700);
   });
+
+  test('固定标签排在最前，取消固定后留在普通分组首位', () {
+    final a = service.create(url: 'https://example.com/a');
+    final b = service.create(url: 'https://example.com/b');
+    final c = service.create(url: 'https://example.com/c');
+
+    service.setPinned(c.id, true);
+    expect(service.tabs.value.map((tab) => tab.id), [c.id, a.id, b.id]);
+
+    // 与主流浏览器一致：取消固定后排在「固定组之后的第一位」，不跳回原位。
+    service.setPinned(c.id, false);
+    expect(service.tabs.value.map((tab) => tab.id), [c.id, a.id, b.id]);
+  });
+
+  test('拖拽只在同一分组内生效', () {
+    final a = service.create(url: 'https://example.com/a');
+    final b = service.create(url: 'https://example.com/b');
+    final pinned = service.create(url: 'https://example.com/pinned');
+    service.setPinned(pinned.id, true);
+
+    // 固定组在前：pinned, a, b
+    service.moveTab(1, 2);
+    expect(service.tabs.value.map((tab) => tab.id), [pinned.id, b.id, a.id]);
+
+    // 把普通标签拖进固定分组：应被拒绝，顺序不变
+    service.moveTab(1, 0);
+    expect(service.tabs.value.map((tab) => tab.id), [pinned.id, b.id, a.id]);
+  });
+
+  test('关闭其它标签保留固定标签与当前标签', () {
+    final pinned = service.create(url: 'https://example.com/pinned');
+    final middle = service.create(url: 'https://example.com/middle');
+    final current = service.create(url: 'https://example.com/current');
+    service.setPinned(pinned.id, true);
+
+    service.closeOthers(current.id);
+
+    final ids = service.tabs.value.map((tab) => tab.id).toList();
+    expect(ids, containsAll([pinned.id, current.id]));
+    expect(ids, isNot(contains(middle.id)));
+    expect(service.activeTabId.value, current.id);
+    // 被关掉的那条仍可恢复
+    expect(service.recentlyClosed.any((tab) => tab.id == middle.id), isTrue);
+  });
+
+  test('关闭其它标签时当前标签被固定也会保留', () {
+    final pinned = service.create(url: 'https://example.com/pinned');
+    final other = service.create(url: 'https://example.com/other');
+    service.setPinned(pinned.id, true);
+
+    service.closeOthers(pinned.id);
+
+    expect(service.tabs.value.map((tab) => tab.id), [pinned.id]);
+    expect(service.activeTabId.value, pinned.id);
+    expect(service.byId(other.id), isNull);
+  });
 }

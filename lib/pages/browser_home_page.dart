@@ -26,6 +26,7 @@ import '../widgets/browser/quick_access_grid.dart';
 import 'browser_scope_page.dart';
 import 'network_settings_page/network_settings_page.dart';
 import 'bookmark_list_page.dart';
+import 'browser_data_page.dart';
 import 'download_list_page.dart';
 import 'my_browser_page.dart';
 import 'settings_page.dart';
@@ -250,6 +251,13 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
     );
   }
 
+  void _openBrowserData() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const BrowserDataPage()),
+    );
+  }
+
   void _openSettings() {
     Navigator.push(
       context,
@@ -294,6 +302,9 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
         break;
       case 'downloads':
         _openDownloads();
+        break;
+      case 'clear_data':
+        _openBrowserData();
         break;
       case 'network':
         _openNetworkSettings();
@@ -415,6 +426,16 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
                       Icon(Symbols.download_rounded),
                       SizedBox(width: 10),
                       Text('下载'),
+                    ],
+                  ),
+                ),
+                const PopupMenuItem(
+                  value: 'clear_data',
+                  child: Row(
+                    children: [
+                      Icon(Symbols.delete_sweep_rounded),
+                      SizedBox(width: 10),
+                      Text('清除浏览数据'),
                     ],
                   ),
                 ),

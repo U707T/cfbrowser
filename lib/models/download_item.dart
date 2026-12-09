@@ -1,5 +1,5 @@
 /// 下载状态
-enum DownloadItemStatus { downloading, completed, failed }
+enum DownloadItemStatus { downloading, paused, completed, failed }
 
 /// 下载记录数据模型
 class DownloadItem {
@@ -26,6 +26,14 @@ class DownloadItem {
   /// 身份信息就可能在删旧记录时误删新文件（QA-3 类问题）。
   final DateTime? fileModifiedAt;
 
+  /// 暂停时保留下来的临时文件路径；没有暂停过为 null。
+  ///
+  /// 续传要接着这个文件追加，不能重新预留（否则旧数据会丢）。
+  final String? temporaryPath;
+
+  /// 已经写入的字节数。暂停时用它作为续传起点。
+  final int receivedBytes;
+
   const DownloadItem({
     required this.id,
     required this.url,
@@ -38,7 +46,15 @@ class DownloadItem {
     this.mimeType,
     this.error,
     this.fileModifiedAt,
+    this.temporaryPath,
+    this.receivedBytes = 0,
   });
+
+  /// 是否可以通过 Range 从 [receivedBytes] 继续。
+  bool get canResume =>
+      status == DownloadItemStatus.paused &&
+      temporaryPath != null &&
+      receivedBytes > 0;
 
   DownloadItem copyWith({
     String? fileName,
@@ -48,6 +64,8 @@ class DownloadItem {
     int? fileSize,
     Object? error = _unset,
     DateTime? fileModifiedAt,
+    String? temporaryPath,
+    int? receivedBytes,
   }) => DownloadItem(
     id: id,
     url: url,
@@ -60,6 +78,8 @@ class DownloadItem {
     mimeType: mimeType,
     error: identical(error, _unset) ? this.error : error as String?,
     fileModifiedAt: fileModifiedAt ?? this.fileModifiedAt,
+    temporaryPath: temporaryPath ?? this.temporaryPath,
+    receivedBytes: receivedBytes ?? this.receivedBytes,
   );
 
   Map<String, dynamic> toJson() => {
@@ -74,6 +94,8 @@ class DownloadItem {
     'mimeType': mimeType,
     'error': error,
     'fileModifiedAt': fileModifiedAt?.toIso8601String(),
+    'temporaryPath': temporaryPath,
+    'receivedBytes': receivedBytes,
   };
 
   factory DownloadItem.fromJson(Map<String, dynamic> json) => DownloadItem(
@@ -91,5 +113,7 @@ class DownloadItem {
     mimeType: json['mimeType'] as String?,
     error: json['error'] as String?,
     fileModifiedAt: DateTime.tryParse(json['fileModifiedAt'] as String? ?? ''),
+    temporaryPath: json['temporaryPath'] as String?,
+    receivedBytes: json['receivedBytes'] as int? ?? 0,
   );
 }
