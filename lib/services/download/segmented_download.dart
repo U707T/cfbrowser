@@ -8,9 +8,14 @@ import 'package:synchronized/synchronized.dart';
 
 /// 服务端不支持/不适合分段下载时抛出，调用方应回退到单连接下载。
 class SegmentedDownloadUnsupported implements Exception {
-  const SegmentedDownloadUnsupported(this.reason);
+  const SegmentedDownloadUnsupported(this.reason, {this.expected = false});
 
   final String reason;
+
+  /// 是否为「本来就不该分段」的预期情况（文件太小、服务端不支持 Range、
+  /// 缺少验证器）。这类情况不应触发全局分段冷却，否则一次小文件下载会让
+  /// 之后 10 分钟的大文件都退回单连接。
+  final bool expected;
 
   @override
   String toString() => 'SegmentedDownloadUnsupported($reason)';
@@ -83,7 +88,7 @@ class SegmentedDownloadPlan {
 
   factory SegmentedDownloadPlan.forTotal(int total) {
     if (total < minTotalBytes) {
-      throw const SegmentedDownloadUnsupported('文件小于 2 MB');
+      throw const SegmentedDownloadUnsupported('文件小于 2 MB', expected: true);
     }
     final rawSize = (total / _targetChunks).ceil();
     var segmentSize = rawSize.clamp(minSegmentBytes, maxSegmentBytes).toInt();
@@ -201,7 +206,7 @@ class SegmentedDownloader {
     _attachCallerCancel();
     final probe = await _probe();
     if (probe == null) {
-      throw const SegmentedDownloadUnsupported('服务器不支持 Range');
+      throw const SegmentedDownloadUnsupported('服务器不支持 Range', expected: true);
     }
 
     final plan = SegmentedDownloadPlan.forTotal(probe.total);
@@ -213,7 +218,10 @@ class SegmentedDownloader {
       // 213 个分段各用 If-Range 的前提是有一个强验证器。没有 ETag /
       // Last-Modified 时，并发分段可能各自拿到不同版本、拼出混合文件；
       // 交给调用方回退单连接。
-      throw const SegmentedDownloadUnsupported('响应缺少 ETag/Last-Modified 验证器');
+      throw const SegmentedDownloadUnsupported(
+        '响应缺少 ETag/Last-Modified 验证器',
+        expected: true,
+      );
     }
     _minWorkers = plan.minWorkers;
     _maxWorkers = plan.maxWorkers;

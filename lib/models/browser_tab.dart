@@ -21,6 +21,7 @@ class BrowserTab {
     required this.historyIndex,
     required this.updatedAt,
     this.isPrivate = false,
+    this.isPopup = false,
     this.desktopMode = false,
     this.scrollY = 0,
   });
@@ -39,6 +40,12 @@ class BrowserTab {
 
   /// 无痕标签页：不写浏览历史、不灌入站点登录态，也不参与持久化。
   final bool isPrivate;
+
+  /// 网页 `window.open` 开出的临时弹窗：不持久化，也不进入「最近关闭」。
+  ///
+  /// OAuth/支付弹窗的 URL 常带一次性 `code`/`state`，关闭后不应被当成普通
+  /// 标签恢复。
+  final bool isPopup;
 
   /// 桌面版网站（覆盖 User-Agent）。
   final bool desktopMode;
@@ -74,6 +81,7 @@ class BrowserTab {
     int? historyIndex,
     DateTime? updatedAt,
     bool? isPrivate,
+    bool? isPopup,
     bool? desktopMode,
     double? scrollY,
   }) {
@@ -85,6 +93,7 @@ class BrowserTab {
       historyIndex: historyIndex ?? this.historyIndex,
       updatedAt: updatedAt ?? this.updatedAt,
       isPrivate: isPrivate ?? this.isPrivate,
+      isPopup: isPopup ?? this.isPopup,
       desktopMode: desktopMode ?? this.desktopMode,
       scrollY: scrollY ?? this.scrollY,
     );
@@ -99,6 +108,7 @@ class BrowserTab {
       'historyIndex': historyIndex,
       'updatedAt': updatedAt.toIso8601String(),
       'isPrivate': isPrivate,
+      'isPopup': isPopup,
       'desktopMode': desktopMode,
       'scrollY': scrollY,
     };
@@ -140,6 +150,7 @@ class BrowserTab {
           TimeUtils.parseUtcTime(json['updatedAt'] as String?) ??
           DateTime.now(),
       isPrivate: json['isPrivate'] as bool? ?? false,
+      isPopup: json['isPopup'] as bool? ?? false,
       desktopMode: json['desktopMode'] as bool? ?? false,
       scrollY: _parseScrollY(json['scrollY']),
     );

@@ -171,6 +171,34 @@ void main() {
       expect(fileA.existsSync(), isTrue);
       expect(fileB.existsSync(), isTrue);
     });
+    test('取消不会把已完成记录改成失败', () async {
+      final notifier = await _notifierWith([
+        _itemJson(id: 'done', savePath: 'done.pdf'),
+      ]);
+
+      notifier.cancel('done');
+
+      expect(notifier.state.single.status, DownloadItemStatus.completed);
+      expect(notifier.state.single.error, isNull);
+    });
+
+    test('路径被新下载复用时只移除旧记录，不删新文件', () async {
+      final file = File(p.join(dir.path, 'same.pdf'))
+        ..writeAsStringSync('new content');
+      // 旧记录完成于很久以前，文件修改时间已明显晚于它。
+      final notifier = await _notifierWith([
+        {
+          ..._itemJson(id: 'old', savePath: file.path),
+          'fileModifiedAt': DateTime(2020, 1, 1).toIso8601String(),
+        },
+      ]);
+
+      await notifier.deleteFileAndRecord('old');
+
+      expect(file.existsSync(), isTrue);
+      expect(notifier.state, isEmpty);
+    });
+
     test('清记录保留文件，显式删除只影响指定文件', () async {
       final a = File(p.join(dir.path, 'a.pdf'))..writeAsStringSync('a');
       final b = File(p.join(dir.path, 'b.pdf'))..writeAsStringSync('b');

@@ -50,6 +50,7 @@ class DataBackupService {
     'bg_shared_session_key',
     'one_time_password',
     'cfhub_probe_', // 探针上报令牌 / 绑定的账号 id(cfhub 按账号发,换机无效)
+    'doh_accel_', // 加速服务的 Bearer 令牌、会员与设备绑定、退避状态(换机无效)
     // ── 设备绑定 / 运行态 ──
     'vpn_suppressed_',
     'per_device_cert_installed',

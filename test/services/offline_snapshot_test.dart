@@ -87,6 +87,28 @@ void main() {
       expect(asset!.content, [1, 2, 3]);
     });
 
+    test('原页面非 UTF-8 编码声明被替换为 utf-8', () {
+      final snapshot = OfflineSnapshotBuilder.build(
+        url: 'https://example.com/gbk',
+        html:
+            '<html><head><meta charset="gbk"><title>中文</title></head>'
+            '<body><p>正文</p></body></html>',
+        title: '中文',
+        assets: const [],
+        savedAt: DateTime(2026, 12, 9),
+      );
+      final html = utf8.decode(
+        ZipDecoder()
+            .decodeBytes(snapshot.bytes)
+            .findFile('index.html')!
+            .content,
+      );
+
+      expect(html, contains('charset="utf-8"'));
+      expect(html.toLowerCase(), isNot(contains('charset="gbk"')));
+      expect(html, contains('正文'));
+    });
+
     test('文件名非法字符被替换且长度受限', () {
       final name = OfflineSnapshotBuilder.suggestFileName(
         title: 'a/b:c*d?e"f<g>h|i\\j 很长的标题很长的标题很长的标题很长的标题',

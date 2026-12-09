@@ -116,6 +116,10 @@ void main() {
         'auth_passive_logout_history_v1',
         'bg_shared_session_key',
         'one_time_password',
+        'doh_accel_token',
+        'doh_accel_member',
+        'doh_accel_last_connect',
+        'doh_accel_backoff',
         // 设备/运行态
         'vpn_suppressed_doh',
         'per_device_cert_installed',

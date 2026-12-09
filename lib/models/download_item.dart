@@ -20,6 +20,12 @@ class DownloadItem {
   /// 重试时新建记录自然清空，成功后也置空（Wave B B2）。
   final String? error;
 
+  /// 完成时本地文件的修改时间，用于删除前确认路径仍指向本文档。
+  ///
+  /// 文件被用户在 App 外删除后，同名的新下载可能复用同一个路径；没有这份
+  /// 身份信息就可能在删旧记录时误删新文件（QA-3 类问题）。
+  final DateTime? fileModifiedAt;
+
   const DownloadItem({
     required this.id,
     required this.url,
@@ -31,6 +37,7 @@ class DownloadItem {
     this.progress = 0,
     this.mimeType,
     this.error,
+    this.fileModifiedAt,
   });
 
   DownloadItem copyWith({
@@ -40,6 +47,7 @@ class DownloadItem {
     double? progress,
     int? fileSize,
     Object? error = _unset,
+    DateTime? fileModifiedAt,
   }) => DownloadItem(
     id: id,
     url: url,
@@ -51,6 +59,7 @@ class DownloadItem {
     progress: progress ?? this.progress,
     mimeType: mimeType,
     error: identical(error, _unset) ? this.error : error as String?,
+    fileModifiedAt: fileModifiedAt ?? this.fileModifiedAt,
   );
 
   Map<String, dynamic> toJson() => {
@@ -64,6 +73,7 @@ class DownloadItem {
     'progress': progress,
     'mimeType': mimeType,
     'error': error,
+    'fileModifiedAt': fileModifiedAt?.toIso8601String(),
   };
 
   factory DownloadItem.fromJson(Map<String, dynamic> json) => DownloadItem(
@@ -80,5 +90,6 @@ class DownloadItem {
     progress: (json['progress'] as num?)?.toDouble() ?? 0,
     mimeType: json['mimeType'] as String?,
     error: json['error'] as String?,
+    fileModifiedAt: DateTime.tryParse(json['fileModifiedAt'] as String? ?? ''),
   );
 }

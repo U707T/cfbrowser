@@ -73,6 +73,34 @@ class DohProxyService {
   /// 最近一次启动失败的原因
   String? get lastError => _lastError;
 
+  /// 启动失败信息脱敏（QA-9）。
+  ///
+  /// 桌面进程模式失败时 [ProcessException.toString] 会带上完整命令行，其中
+  /// `--upstream-pass` / `--upstream-user` 是上游代理凭据。这个字符串会进入
+  /// 网络设置页、错误页且可一键复制，必须先去掉命令行和凭据参数。
+  @visibleForTesting
+  static String sanitizeStartFailure(Object error) {
+    var text = error.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (text.isEmpty) return error.runtimeType.toString();
+    // `Command:` 之后是可执行文件路径与全部参数，整体不展示。
+    text = text.replaceAll(RegExp(r'Command:.*$'), 'Command: ***');
+    // 兜底：错误文本单独带出参数时也只保留键名。
+    text = text.replaceAllMapped(
+      RegExp(r'(--upstream-(?:pass|user|cipher))\s+\S+'),
+      (match) => '${match[1]} ***',
+    );
+    // URL userinfo（http://user:pass@host）同样不能出现在提示里。
+    text = text.replaceAllMapped(
+      RegExp(r'([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@]+@'),
+      (match) => '${match[1]}***@',
+    );
+    const maxLength = 200;
+    if (text.length > maxLength) {
+      text = '${text.substring(0, maxLength)}…';
+    }
+    return text;
+  }
+
   /// 启动 DOH 代理
   ///
   /// [preferredPort] - 首选端口（0 为自动选择）
@@ -112,6 +140,7 @@ class DohProxyService {
     String? reportUrl,
     String? reportBearer,
     List<String> extraCoveredHosts = const [],
+
     /// MITM/ECH 范围（显式下发）。以前不传，`DohProxyFfi.start()` 会回落到
     /// `ProxyLeafTrust.mitmHosts`，而那段代码跑在独立 isolate 里 —— 那里的
     /// `BrowserScopeService` 是未初始化的新单例，永远只有默认范围（🔴1）。
@@ -387,7 +416,7 @@ class DohProxyService {
           appVersion: appVersion,
           networkSig: networkSig,
           preconnectHosts: preconnectHosts,
-            browserTls: browserTls,
+          browserTls: browserTls,
           fingerprintCachePath: fingerprintCachePath,
           webviewUserAgent: webviewUserAgent,
         );
@@ -405,7 +434,7 @@ class DohProxyService {
         return true;
       });
     } catch (e) {
-      _lastError = 'FFI 启动异常: $e';
+      _lastError = 'FFI 启动异常: ${sanitizeStartFailure(e)}';
       NetworkLogger.log('[DOH] $_lastError');
       return false;
     }
@@ -590,7 +619,7 @@ class DohProxyService {
 
       return true;
     } catch (e) {
-      _lastError = '启动失败: $e';
+      _lastError = '启动失败: ${sanitizeStartFailure(e)}';
       NetworkLogger.log('[DOH] $_lastError');
       await stop();
       return false;
@@ -923,10 +952,7 @@ class DohProxyService {
     return _enqueueFfiOp(() async {
       final sendPort = await _ensureFfiIsolate();
       final response = ReceivePort();
-      sendPort.send({
-        'cmd': 'take_accel_update',
-        'replyTo': response.sendPort,
-      });
+      sendPort.send({'cmd': 'take_accel_update', 'replyTo': response.sendPort});
       final result = await _awaitFfiReply(response);
       if (result is! Map || result['ok'] != true) return null;
       final data = result['data'];
@@ -965,10 +991,7 @@ class DohProxyService {
     return _enqueueFfiOp(() async {
       final sendPort = await _ensureFfiIsolate();
       final response = ReceivePort();
-      sendPort.send({
-        'cmd': 'select_status',
-        'replyTo': response.sendPort,
-      });
+      sendPort.send({'cmd': 'select_status', 'replyTo': response.sendPort});
       final result = await _awaitFfiReply(response);
       if (result is! Map || result['ok'] != true) return null;
       final data = result['data'];
@@ -983,10 +1006,7 @@ class DohProxyService {
     return _enqueueFfiOp(() async {
       final sendPort = await _ensureFfiIsolate();
       final response = ReceivePort();
-      sendPort.send({
-        'cmd': 'select_rerace',
-        'replyTo': response.sendPort,
-      });
+      sendPort.send({'cmd': 'select_rerace', 'replyTo': response.sendPort});
       final result = await _awaitFfiReply(response);
       return result is Map && result['ok'] == true && result['started'] == true;
     });

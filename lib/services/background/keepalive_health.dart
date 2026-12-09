@@ -38,6 +38,13 @@ class KeepAliveHealth {
 
   static bool _pendingNotice = false;
 
+  /// 已经提示并记录过的失败阶段。
+  ///
+  /// 后台保活失败往往是持续性的（例如 Android 12+ 永久拒绝前台服务），
+  /// 每次回前台都弹一次提示、每轮都写一条日志只会打扰用户并让日志无限增长；
+  /// 同一阶段在本次进程内只提示/记录一次（QA-8）。
+  static final Set<String> _reportedStages = <String>{};
+
   /// 测试注入：避免在 widget test 里触发真实文件 IO。
   @visibleForTesting
   static void Function(Map<String, dynamic> entry)? logSinkForTesting;
@@ -54,6 +61,12 @@ class KeepAliveHealth {
       occurredAt: DateTime.now(),
     );
     lastFailure.value = failure;
+    // 每次失败都更新最近状态，但同一阶段只提示/落盘一次，避免持续性失败
+    // 每轮都弹提示、把日志刷满（QA-8）。
+    if (!_reportedStages.add(stage)) {
+      debugPrint('[KeepAliveHealth] ${failure.displayText}（已记录过，本次不再提示）');
+      return;
+    }
     _pendingNotice = true;
     final entry = <String, dynamic>{
       'timestamp': failure.occurredAt.toIso8601String(),
@@ -84,6 +97,7 @@ class KeepAliveHealth {
   static void resetForTesting() {
     lastFailure.value = null;
     _pendingNotice = false;
+    _reportedStages.clear();
     logSinkForTesting = null;
   }
 

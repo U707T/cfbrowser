@@ -122,6 +122,7 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
       status: DownloadItemStatus.completed,
       progress: 1,
       mimeType: mimeType,
+      fileModifiedAt: _fileModifiedOrNull(savePath),
     );
     state = [item, ...state];
     _save();
@@ -245,7 +246,12 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
           );
         },
       );
-      _updateItem(id, status: DownloadItemStatus.completed, progress: 1.0);
+      _updateItem(
+        id,
+        status: DownloadItemStatus.completed,
+        progress: 1.0,
+        fileModifiedAt: _fileModifiedOrNull(savePath),
+      );
       // 进度 Toast 原位变成完成提示，带"查看"按钮跳转下载列表
       toastHandle.complete(
         S.current.myBrowser_downloadComplete,
@@ -319,6 +325,15 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
 
   /// 取消下载
   void cancel(String id) {
+    // 只对仍在下载、且确实持有取消令牌的记录生效。下载刚完成时列表可能
+    // 还显示上一帧的「下载中」，此时点取消不能把已完成记录改成失败。
+    if (!_cancelTokens.containsKey(id)) return;
+    if (!state.any(
+      (item) => item.id == id && item.status == DownloadItemStatus.downloading,
+    )) {
+      _cancelTokens.remove(id);
+      return;
+    }
     _cancelTokens[id]?.cancel();
     _cancelTokens.remove(id);
     _updateItem(
@@ -349,8 +364,31 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     final item = matches.first;
     if (item.status != DownloadItemStatus.completed) return;
     final file = File(item.savePath);
-    if (await file.exists()) await file.delete();
+    if (await file.exists()) {
+      // 路径可能已被「用户在 App 外删除旧文件 + 又下载了同名文件」复用。
+      // 只有修改时间与完成时记录的一致才认为是同一份文件，避免误删。
+      final expected = item.fileModifiedAt;
+      if (expected != null) {
+        final actual = (await file.stat()).modified;
+        if (actual.difference(expected).abs() > const Duration(seconds: 2)) {
+          removeById(id);
+          ToastService.showInfo('文件已被新的下载替换，已只移除这条记录');
+          return;
+        }
+      }
+      await file.delete();
+    }
     removeById(id);
+  }
+
+  /// 读取文件修改时间；文件不存在或读取失败时返回 null（旧行为）。
+  static DateTime? _fileModifiedOrNull(String path) {
+    try {
+      final file = File(path);
+      return file.existsSync() ? file.statSync().modified : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// 清除已完成的记录，不删除本地文件。
@@ -369,6 +407,7 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
     double? progress,
     int? fileSize,
     String? error,
+    DateTime? fileModifiedAt,
     bool updateError = false,
   }) {
     state = [
@@ -381,6 +420,7 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
               status: status,
               progress: progress,
               fileSize: fileSize,
+              fileModifiedAt: fileModifiedAt,
             ),
             error,
             updateError,

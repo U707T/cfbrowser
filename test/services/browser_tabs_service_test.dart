@@ -169,6 +169,34 @@ void main() {
     expect(current.historyIndex, 2);
   });
 
+  test('重复 URL 历史按方向移动指针，前进不会被误判成后退', () {
+    final tab = service.create(url: 'https://example.com/a');
+    service.recordNavigation(tab.id, 'https://example.com/b');
+    // 从 B 点链接回到 A：新导航，历史变成 A→B→A，指针在索引 2。
+    service.recordNavigation(tab.id, 'https://example.com/a');
+
+    // 后退到 B。
+    service.recordNavigation(
+      tab.id,
+      'https://example.com/b',
+      historyTraversal: true,
+      traversalBack: true,
+    );
+    expect(service.byId(tab.id)!.historyIndex, 1);
+
+    // 再前进到第二个 A：前后相邻项都是 A，必须按方向选后一项。
+    service.recordNavigation(
+      tab.id,
+      'https://example.com/a',
+      historyTraversal: true,
+      traversalBack: false,
+    );
+    final current = service.byId(tab.id)!;
+    expect(current.historyIndex, 2);
+    expect(current.canGoForward, isFalse);
+    expect(current.history.length, 3);
+  });
+
   test('关闭标签页会选中相邻标签', () {
     final first = service.create(url: 'https://example.com/1');
     final second = service.create(url: 'https://example.com/2');
@@ -188,6 +216,22 @@ void main() {
     final raw = prefs.getString('browser_tabs_v1') ?? '';
     expect(raw, contains('https://example.com/normal'));
     expect(raw, isNot(contains('https://example.com/secret')));
+  });
+
+  test('弹窗标签不写入持久化，也不进入最近关闭', () async {
+    service.create(url: 'https://example.com/normal');
+    final popup = service.create(
+      url: 'https://example.com/oauth?code=one-time',
+      isPopup: true,
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString('browser_tabs_v1') ?? '';
+    expect(raw, isNot(contains('code=one-time')));
+
+    service.close(popup.id);
+    expect(service.recentlyClosedCount.value, 0);
   });
 
   test('从持久化恢复时丢弃无痕标签', () async {

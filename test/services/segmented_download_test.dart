@@ -36,12 +36,18 @@ void main() {
       expect(plan.maxWorkers, 3);
     });
 
-    test('小于 2 MB 时抛 Unsupported', () {
+    test('小于 2 MB 时抛 Unsupported，且标记为预期情况（不触发全局冷却）', () {
       expect(
         () => SegmentedDownloadPlan.forTotal(
           SegmentedDownloadPlan.minTotalBytes - 1,
         ),
-        throwsA(isA<SegmentedDownloadUnsupported>()),
+        throwsA(
+          isA<SegmentedDownloadUnsupported>().having(
+            (error) => error.expected,
+            'expected',
+            isTrue,
+          ),
+        ),
       );
     });
   });

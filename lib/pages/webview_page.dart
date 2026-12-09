@@ -183,6 +183,12 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   /// 没消费掉就说明这次遍历没成功，后续导航仍按新导航处理。
   String? _pendingTraversalTarget;
 
+  /// [pendingTraversalTarget] 对应的方向：true=后退，false=前进。
+  ///
+  /// 同一 URL 可能在历史里出现多次（A→B→A），只比较 URL 会把前进记成
+  /// 后退、指针落到错误的旧项，因此必须把方向一起带下来。
+  bool _pendingTraversalBack = true;
+
   /// Android 预测返回手势接管。
   ///
   /// 有网页历史时 `PopScope.canPop` 为 false，框架与本仓的「全屏侧滑返回」
@@ -263,6 +269,9 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
           url: widget.url,
           title: widget.title ?? '',
           isPrivate: widget.private,
+          // 网页 window.open 弹窗是一次性页面（OAuth/支付回调），不落盘、
+          // 不进最近关闭，关闭即消失。
+          isPopup: widget.windowId != null,
         );
     _tabId = tab.id;
     _isPrivate = tab.isPrivate;
@@ -480,6 +489,9 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   }) async {
     final y = target.round();
     if (y <= 0) return;
+    // 加载完成前用户已经自己滚过（慢页面很常见）：不要再把页面拉回旧位置。
+    // 原来只在 700ms 补滚前检查，第一次 scrollTo 仍会抢走用户的位置。
+    if (_scrollReportedSinceLoad || webViewRenderGone) return;
 
     _scrollRestoreGate.begin(y.toDouble());
     Future<void> scrollOnce() async {
@@ -714,7 +726,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
 
   /// 站内 URL 首次出现时启动 WebViewUse（无痕标签永远不启动）。
   void _ensureWebViewUse(String url) {
-    if (_isPrivate || !_isSiteUrl(url)) return;
+    if (!mounted || _isPrivate || !_isSiteUrl(url)) return;
     // 站内页面出现 = 论坛网络栈真正要用的时候：统一从这里启动
     // priming / 预加载 / 会话判定（幂等，MainPage 也会调）。
     unawaited(ensureForumNetworkReady(reason: 'in_app_browser'));
@@ -730,7 +742,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   /// 只在站内页面停留时做周期对账。跳到站外必须停掉：否则页面在第三方站点
   /// 上，计时器还在读/写 linux.do 的 cookie（与「站外跳过 sweep」相悖）。
   void _syncSessionReconcileTimer(String url) {
-    if (_isPrivate || _webViewUse == null) return;
+    if (!mounted || _isPrivate || _webViewUse == null) return;
     if (!_isSiteUrl(url)) {
       _sessionTokenReconcileTimer?.cancel();
       _sessionTokenReconcileTimer = null;
@@ -1212,6 +1224,11 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               // 重灌/加载；站外页面完全不动代理。
                               if (_isAcceleratedUrl(initialUrl)) {
                                 await _ensureGatewayStarted(initialUrl);
+                                // 等网关的几秒里用户可能已经关页/切标签：
+                                // 不能给已销毁的 State 启动使用期和 60s 对账。
+                                if (!mounted || _controller != controller) {
+                                  return;
+                                }
                               }
                               // 等使用期的准备（重灌）完成再加载；准备失败
                               // 也照常加载（取代 RawSetCookieQueue.flush）
@@ -1347,9 +1364,14 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                                     }),
                               );
                             }
-                            // 记录浏览历史（无痕标签只维护内存里的标签历史）
+                            // 记录浏览历史（无痕标签只维护内存里的标签历史）。
+                            // 主文档加载失败时 onLoadStop 仍可能回调，这不算
+                            // 一次真正访问，不能写进持久历史。
                             if (urlString != null && urlString.isNotEmpty) {
-                              if (!_isPrivate) {
+                              final failed =
+                                  _loadFailure != null &&
+                                  _loadFailure!.url == urlString;
+                              if (!_isPrivate && !failed) {
                                 ref
                                     .read(webHistoryProvider.notifier)
                                     .record(urlString, _currentTitle);
@@ -1952,6 +1974,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     if (controller == null) {
       if (webViewRenderGone) {
         _pendingTraversalTarget = target;
+        _pendingTraversalBack = back;
         await _navigateToUrl(target);
       }
       return;
@@ -1976,6 +1999,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
       }
       if (!mounted || controller != _controller) return;
       _pendingTraversalTarget = target;
+      _pendingTraversalBack = back;
       if (nativeTarget == target) {
         if (back) {
           await controller.goBack();
@@ -1999,12 +2023,14 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   /// 历史遍历；其余一律按新导航处理（截断前进历史后追加）。
   void _recordNavigation(String url, {String? title}) {
     final traversal = url == _pendingTraversalTarget;
+    final traversalBack = traversal ? _pendingTraversalBack : null;
     if (traversal) _pendingTraversalTarget = null;
     _tabs.recordNavigation(
       _tabId,
       url,
       title: title,
       historyTraversal: traversal,
+      traversalBack: traversalBack,
     );
   }
 
@@ -2231,15 +2257,18 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
       ToastService.showError(plan.error ?? '无法识别站点域名');
       return;
     }
-    if (plan.requiresConfirm) {
-      final confirmed = await _confirmSiteAcceleration(plan);
-      if (confirmed != true || !mounted) return;
-    }
-
+    // 确认框也算「在途」：对话框打开期间菜单还能再触发一次，若等确认后
+    // 才置位 busy，会出现两次 setMitmHosts + 两次网关重启（QA-3）。
     _siteAccelBusy = true;
     setState(() {});
     try {
-      await BrowserScopeService.instance.setMitmHosts(plan.nextHosts);
+      if (plan.requiresConfirm) {
+        final confirmed = await _confirmSiteAcceleration(plan);
+        if (confirmed != true || !mounted) return;
+      }
+      final update = await BrowserScopeService.instance.setMitmHosts(
+        plan.nextHosts,
+      );
       final restarted = await NetworkSettingsService.instance.restartProxy();
       final processMode = NetworkSettingsService.instance.proxyIsProcessMode;
       if (!mounted) return;
@@ -2250,6 +2279,14 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
             : restarted
             ? '已启用 ${plan.host} 加速：刷新页面后生效'
             : '范围已保存，但网关重启失败（原因见网络设置）';
+      } else if (update.restoredDefaults) {
+        // 停用的是最后一个自定义域名：范围会回到默认值，不能只说
+        // 「已停止加速」，否则用户会以为范围被清空（QA-1）。
+        message = processMode
+            ? '已停止加速 ${plan.host}，范围恢复默认（linux.do/ldstatic.com）：桌面进程模式不会生效'
+            : restarted
+            ? '已停止加速 ${plan.host}，范围恢复默认（linux.do/ldstatic.com）：刷新页面后生效'
+            : '范围已恢复默认，但网关重启失败（原因见网络设置）';
       } else {
         message = processMode
             ? '已从加速范围移除，但桌面预览为进程模式：不会生效'
@@ -2496,6 +2533,9 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
         if (_isAcceleratedUrl(urlString)) {
           if (navigationAction.isForMainFrame) {
             await _ensureGatewayStarted(urlString);
+            if (!mounted || _controller != controller) {
+              return NavigationActionPolicy.CANCEL;
+            }
           } else {
             unawaited(_ensureGatewayStarted(urlString));
           }
@@ -2634,6 +2674,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     try {
       if (_isAcceleratedUrl(url)) {
         await _ensureGatewayStarted(url);
+        if (!mounted || _controller != controller) return;
       }
       _ensureWebViewUse(url);
       _pendingTraversalTarget = null;

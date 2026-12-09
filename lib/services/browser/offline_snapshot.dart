@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:html/dom.dart' as dom;
@@ -107,6 +107,47 @@ class OfflineSnapshotBuilder {
     required DateTime savedAt,
     int missingAssetCount = 0,
   }) {
+    final prepared = prepare(
+      url: url,
+      html: html,
+      title: title,
+      assets: assets,
+      savedAt: savedAt,
+      missingAssetCount: missingAssetCount,
+    );
+    final archive = Archive();
+    archive.addFile(
+      ArchiveFile.bytes('index.html', utf8.encode(prepared.html)),
+    );
+    archive.addFile(
+      ArchiveFile.bytes('meta.json', utf8.encode(prepared.metaJson)),
+    );
+    for (final asset in assets) {
+      archive.addFile(ArchiveFile.bytes(asset.path, asset.bytes));
+    }
+
+    final encoded = ZipEncoder().encode(archive);
+    return OfflineSnapshot(
+      fileName: prepared.fileName,
+      bytes: Uint8List.fromList(encoded),
+      assetCount: assets.length,
+      missingAssetCount: missingAssetCount,
+      savedAt: savedAt,
+    );
+  }
+
+  /// 生成快照文件名、改写后的 HTML 与 meta.json，不做 zip 编码。
+  ///
+  /// 保存到磁盘时直接用 [ZipFileEncoder] 写临时文件，省掉「内存里再编码
+  /// 一份完整 zip」的峰值内存（QA-6）；单测仍可用 [build] 拿到内存字节。
+  static ({String fileName, String html, String metaJson}) prepare({
+    required String url,
+    required String html,
+    required String title,
+    required List<SnapshotAsset> assets,
+    required DateTime savedAt,
+    int missingAssetCount = 0,
+  }) {
     final document = html_parser.parse(html);
     final source = Uri.parse(url);
     final originalBase = document
@@ -115,7 +156,7 @@ class OfflineSnapshotBuilder {
     final base = originalBase == null ? source : source.resolve(originalBase);
     final byUrl = {for (final asset in assets) asset.url: asset.path};
     for (final node in document.querySelectorAll(
-      'script,iframe,object,embed,base,link,meta[http-equiv]',
+      'script,iframe,object,embed,base,link,meta[http-equiv],meta[charset]',
     )) {
       node.remove();
     }
@@ -145,12 +186,24 @@ class OfflineSnapshotBuilder {
       }
     }
     // 快照打开后不执行脚本、不提交表单、不自动向原站请求，缺图保留地址但禁载。
-    document.head?.nodes.insert(
-      0,
-      dom.Element.tag('meta')
-        ..attributes['http-equiv'] = 'Content-Security-Policy'
-        ..attributes['content'] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'",
-    );
+    // 文件统一按 UTF-8 写入，原页面的 gbk/gb2312 声明必须替换掉，否则中文乱码。
+    final charset = dom.Element.tag('meta')..attributes['charset'] = 'utf-8';
+    final csp = dom.Element.tag('meta')
+      ..attributes['http-equiv'] = 'Content-Security-Policy'
+      ..attributes['content'] =
+          "default-src 'none'; img-src 'self' data:; "
+          "style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
+    final head = document.head;
+    if (head != null) {
+      head.nodes.insert(0, csp);
+      head.nodes.insert(0, charset);
+    } else {
+      // 没有 head 的碎片页：显式建一个，否则 CSP/编码声明都会丢。
+      final created = dom.Element.tag('head')
+        ..nodes.add(charset)
+        ..nodes.add(csp);
+      document.nodes.insert(0, created);
+    }
     var rewritten = document.outerHtml;
 
     rewritten = _insertBanner(
@@ -158,34 +211,17 @@ class OfflineSnapshotBuilder {
       _bannerHtml(savedAt: savedAt, missingAssetCount: missingAssetCount),
     );
 
-    final archive = Archive();
-    archive.addFile(ArchiveFile.bytes('index.html', utf8.encode(rewritten)));
-    archive.addFile(
-      ArchiveFile.bytes(
-        'meta.json',
-        utf8.encode(
-          jsonEncode(<String, Object?>{
-            'format': 'cfbrowser-offline-snapshot',
-            'url': url,
-            'title': title,
-            'savedAt': savedAt.toIso8601String(),
-            'assetCount': assets.length,
-            'missingAssetCount': missingAssetCount,
-          }),
-        ),
-      ),
-    );
-    for (final asset in assets) {
-      archive.addFile(ArchiveFile.bytes(asset.path, asset.bytes));
-    }
-
-    final encoded = ZipEncoder().encode(archive);
-    return OfflineSnapshot(
+    return (
       fileName: suggestFileName(title: title, url: url, savedAt: savedAt),
-      bytes: Uint8List.fromList(encoded),
-      assetCount: assets.length,
-      missingAssetCount: missingAssetCount,
-      savedAt: savedAt,
+      html: rewritten,
+      metaJson: jsonEncode(<String, Object?>{
+        'format': 'cfbrowser-offline-snapshot',
+        'url': url,
+        'title': title,
+        'savedAt': savedAt.toIso8601String(),
+        'assetCount': assets.length,
+        'missingAssetCount': missingAssetCount,
+      }),
     );
   }
 
@@ -327,7 +363,7 @@ class OfflineSnapshotService {
       }
     }
 
-    final snapshot = OfflineSnapshotBuilder.build(
+    final prepared = OfflineSnapshotBuilder.prepare(
       url: url,
       html: html,
       title: title,
@@ -342,24 +378,45 @@ class OfflineSnapshotService {
       await DownloadService.instance.sweepStaleDownloadFiles();
     final reservation = DownloadService.reserveAvailableDownload(
       directory: targetDirectory,
-      fileName: snapshot.fileName,
+      fileName: prepared.fileName,
     );
     try {
-      await File(reservation.temporaryPath)
-          .writeAsBytes(snapshot.bytes, flush: true);
+      // 直接编码进预留的临时文件：assets 已经在内存里，这里不再额外生成
+      // 一份同体积的 zip 字节（QA-6 的峰值内存主要来自这一步）。
+      final encoder = ZipFileEncoder();
+      encoder.create(reservation.temporaryPath);
+      try {
+        encoder.addArchiveFile(
+          ArchiveFile.bytes('index.html', utf8.encode(prepared.html)),
+        );
+        encoder.addArchiveFile(
+          ArchiveFile.bytes('meta.json', utf8.encode(prepared.metaJson)),
+        );
+        for (final asset in assets) {
+          encoder.addArchiveFile(ArchiveFile.bytes(asset.path, asset.bytes));
+        }
+      } catch (_) {
+        // 已经写了一半的 zip 没有保留价值，关闭流后再交给 release 清理。
+        try {
+          await encoder.close();
+        } catch (_) {}
+        rethrow;
+      }
+      await encoder.close();
+      final size = await File(reservation.temporaryPath).length();
       await reservation.commit();
+
+      return OfflineSnapshotSaveResult(
+        savePath: reservation.savePath,
+        fileName: p.basename(reservation.savePath),
+        bytes: size,
+        assetCount: assets.length,
+        missingAssetCount: missing,
+      );
     } catch (_) {
       await reservation.release();
       rethrow;
     }
-
-    return OfflineSnapshotSaveResult(
-      savePath: reservation.savePath,
-      fileName: p.basename(reservation.savePath),
-      bytes: snapshot.totalBytes,
-      assetCount: snapshot.assetCount,
-      missingAssetCount: snapshot.missingAssetCount,
-    );
   }
 
   static Future<Uint8List?> _fetchQuietly(

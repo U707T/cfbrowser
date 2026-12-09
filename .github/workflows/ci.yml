@@ -83,6 +83,8 @@ jobs:
             test/services/data_backup_service_test.dart \
             test/services/local_draft_store_test.dart \
             test/services/notion_sync_service_test.dart \
+            test/services/keepalive_health_test.dart \
+            test/services/network/doh_proxy/doh_proxy_start_failure_sanitize_test.dart \
             test/services/webview_trust_test.dart
 
   build-android:

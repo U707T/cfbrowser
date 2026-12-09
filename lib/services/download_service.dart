@@ -277,9 +277,11 @@ class DownloadService {
       _segmentedCooldownUntil = null;
       return;
     } on SegmentedDownloadUnsupported catch (error) {
-      // 小文件 / 服务端不支持 Range / 返回 200：静默回退，属于预期路径。
+      // 小文件 / 服务端不支持 Range / 缺少验证器：静默回退，属于预期路径。
+      // 预期路径不进入全局冷却，否则一次小文件下载会让之后 10 分钟的大文件
+      // 都退回单连接（与「连续失败才冷却」的原意不符）。
       debugPrint('[DownloadService] 回退单连接: ${error.reason}');
-      _disableSegmented(error.reason);
+      if (!error.expected) _disableSegmented(error.reason);
     } on DioException catch (error) {
       if (error.type == DioExceptionType.cancel) rethrow;
       debugPrint('[DownloadService] 分段下载失败，回退单连接: $error');

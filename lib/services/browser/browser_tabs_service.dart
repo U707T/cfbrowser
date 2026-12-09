@@ -70,6 +70,8 @@ class BrowserTabsService {
                 item.map((key, value) => MapEntry(key.toString(), value)),
               );
               if (tab.isPrivate) continue;
+              // 旧版本可能把普通 window.open 弹窗写进了磁盘；不要复活。
+              if (tab.isPopup) continue;
               if (tab.id.isEmpty ||
                   (tab.url.isNotEmpty && !BrowserUrl.isWebUrl(tab.url))) {
                 preserveBrowserStorage(prefs, _tabsKey, raw);
@@ -118,6 +120,7 @@ class BrowserTabsService {
     String url = '',
     String title = '',
     bool isPrivate = false,
+    bool isPopup = false,
     bool activate = true,
     bool desktopMode = false,
     double scrollY = 0,
@@ -132,6 +135,7 @@ class BrowserTabsService {
       historyIndex: history.isEmpty ? -1 : 0,
       updatedAt: DateTime.now(),
       isPrivate: isPrivate,
+      isPopup: isPopup,
       desktopMode: desktopMode,
       scrollY: _sanitizeScrollY(scrollY),
     );
@@ -245,7 +249,7 @@ class BrowserTabsService {
   }
 
   void _rememberClosed(BrowserTab tab) {
-    if (tab.isPrivate || tab.url.isEmpty) return;
+    if (tab.isPrivate || tab.isPopup || tab.url.isEmpty) return;
     _recentlyClosed.add(tab);
     if (_recentlyClosed.length > maxRecentlyClosed) {
       _recentlyClosed.removeRange(
@@ -304,16 +308,20 @@ class BrowserTabsService {
   ///
   /// [historyTraversal] 表示这次导航来自 WebView 自己的后退/前进，而不是
   /// 一次新的页面跳转。回调里两者长得一模一样（都是「URL 变成了历史里的
-  /// 某一项」），只有调用方知道区别，所以必须由调用方标记：
-  /// - `true`：只把指针移到相邻项；对不上相邻项时退化成普通导航；
-  /// - `false`：截断前进历史后追加。**不能**因为 URL 在历史里出现过就跳回
-  ///   旧项 —— 那样从 B 点链接回到 A 时，前进按钮会指向一个 WebView 已经
-  ///   截断掉的页面。
+  /// 某一项」），只有调用方知道区别，所以必须由调用方标记。
+  /// [traversalBack] 进一步说明方向；同一 URL 在历史里出现两次时（A→B→A），
+  /// 只靠 URL 会把「前进到第二个 A」误判成「后退到第一个 A」。
+  /// - `historyTraversal: true`：只把指针移到相邻项；对不上相邻项时退化成
+  ///   普通导航；
+  /// - `historyTraversal: false`：截断前进历史后追加。**不能**因为 URL 在
+  ///   历史里出现过就跳回旧项 —— 那样从 B 点链接回到 A 时，前进按钮会指向
+  ///   一个 WebView 已经截断掉的页面。
   void recordNavigation(
     String id,
     String url, {
     String? title,
     bool historyTraversal = false,
+    bool? traversalBack,
   }) {
     final index = _indexOf(id);
     if (index < 0) return;
@@ -334,21 +342,27 @@ class BrowserTabsService {
 
     final history = <String>[...tab.history];
     var historyIndex = tab.historyIndex;
+    final prevMatches =
+        historyIndex > 0 && history[historyIndex - 1] == cleanUrl;
+    final nextMatches =
+        historyIndex + 1 < history.length &&
+        history[historyIndex + 1] == cleanUrl;
 
     if (history.isEmpty || historyIndex < 0) {
       history.add(cleanUrl);
       historyIndex = 0;
     } else if (history[historyIndex] == cleanUrl) {
       // 同一页面：标题可能后到，历史不动。
-    } else if (historyTraversal &&
-        historyIndex > 0 &&
-        history[historyIndex - 1] == cleanUrl) {
-      // WebView 后退。
+    } else if (historyTraversal && traversalBack == true && prevMatches) {
+      // WebView 后退（方向已知时只认对应方向，避免重复 URL 歧义）。
       historyIndex -= 1;
-    } else if (historyTraversal &&
-        historyIndex + 1 < history.length &&
-        history[historyIndex + 1] == cleanUrl) {
+    } else if (historyTraversal && traversalBack == false && nextMatches) {
       // WebView 前进。
+      historyIndex += 1;
+    } else if (historyTraversal && traversalBack == null && prevMatches) {
+      // 老调用方不带方向：保留原来的双向兜底。
+      historyIndex -= 1;
+    } else if (historyTraversal && traversalBack == null && nextMatches) {
       historyIndex += 1;
     } else {
       // 从当前项之后截断，再追加新页面。
@@ -453,13 +467,15 @@ class BrowserTabsService {
   void _persist() {
     final prefs = _prefs;
     if (prefs == null) return;
-    final persisted = tabs.value.where((tab) => !tab.isPrivate).toList();
+    final persisted = tabs.value
+        .where((tab) => !tab.isPrivate && !tab.isPopup)
+        .toList();
     final json = jsonEncode(persisted.map((tab) => tab.toJson()).toList());
     final active = activeTabId.value;
     final activeTab = active == null ? null : byId(active);
     _writer.enqueue(() async {
       if (!await prefs.setString(_tabsKey, json)) return false;
-      return activeTab == null || activeTab.isPrivate
+      return activeTab == null || activeTab.isPrivate || activeTab.isPopup
           ? prefs.remove(_activeKey)
           : prefs.setString(_activeKey, activeTab.id);
     });
