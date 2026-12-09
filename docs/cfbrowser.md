@@ -93,6 +93,11 @@ cfbrowser 做三件事：改名、开门、把范围变成设置项。
 | 阅读位置 | 每个标签保存滚动位置（document-start 脚本按 500ms 节流上报 `window.scrollY`），切标签、重开标签、冷启动后恢复；只覆盖窗口级滚动，内部滚动容器不保证 |
 | 多窗口 | `window.open` / `target=_blank` 叠一页内置浏览器（`WebViewPage.allowPopups`）：只认用户手势触发，不开 `javaScriptCanOpenWindowsAutomatically`；网页 `window.close()` 关掉自己那页，弹窗的标签在关闭时一并回收并把活动标签还给打开它的页面 |
 | 工具栏 | 底部后退/前进/停止/刷新/主页/分享；菜单含新建标签、无痕标签、查找、桌面版、书签与历史 |
+| 标签管理（1.6.0） | 标签面板支持搜索、固定、拖拽排序与「关闭其它」；固定标签始终排在最前，`closeOthers` 会保留它们，跨分组拖动被拒绝 |
+| 清除浏览数据（1.6.0） | `BrowserDataCleaner` 分项清理 WebView 缓存 / Cookie / 站点存储，`BrowserDataPage` 提供勾选与确认；桌面缺站点存储接口时标为「当前平台不支持」。清 Cookie 会同时退出论坛本地会话 |
+| 下载暂停续传（1.6.0） | `DownloadItemStatus.paused` + `temporaryPath` + `receivedBytes`；续传走单连接 Range 追加写入，服务端不支持 Range 或临时文件长度不符时自动从头重下。启动清扫会放过暂停中的下载 |
+| 下载通知（1.6.0） | `LocalNotificationService.showBrowserDownloadProgress/Complete`，通知 id 由下载记录 id 稳定映射，避开 APK 更新的 99001 |
+| 网页翻译 / 总结（1.6.0） | `WebPageAiService` 复用论坛的 `AiChatService`、模型选择与目标语言；只提取可见正文，超长按段落截断，面板支持流式输出、停止、重试与复制 |
 
 > 往返缓存（BFCache）：1.3.2 起在 Android 主动打开（`com.fluxdo/webview_tuning`
 > 通道 + `WebSettingsCompat.setBackForwardCacheEnabled`），并用 `pageshow.persisted`
@@ -110,6 +115,11 @@ cfbrowser 做三件事：改名、开门、把范围变成设置项。
 - 45 秒没有新字节就中止分段、冷却 10 分钟并回退单连接，避免大文件下到中途卡死 App；
 - 服务端忽略 Range、返回 200、分段异常、文件过小时回退原来的 Dio 单连接下载；
 - 临时文件仍由 `DownloadReservation` 独占创建/清理，成功后原子 rename。
+
+暂停/续传（1.6.0）：暂停只取消在途请求并保留占位与临时文件（`shouldKeepTemporary`），
+续传由 `DownloadService.download(resumeFrom:)` 走单连接 Range 追加写入。续传前会核对
+临时文件长度与记录一致，不一致或服务端返回 200 时从头重下，避免拼出坏文件；App 重启
+后的启动清扫会先读取暂停记录、把它们的临时文件登记为活动路径，不会当残留删掉。
 
 ### 2.6 启动器图标
 
