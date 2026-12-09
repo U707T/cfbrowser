@@ -52,4 +52,13 @@ void main() {
     expect(updated.temporaryPath, '/tmp/.fluxdo-download-abc.part');
     expect(updated.receivedBytes, 1024);
   });
+
+  test('暂停得太早（0 字节）时不能续传，调用方应改为重新下载', () {
+    final restored = DownloadItem.fromJson(
+      sample(receivedBytes: 0).toJson(),
+    );
+
+    expect(restored.status, DownloadItemStatus.paused);
+    expect(restored.canResume, isFalse);
+  });
 }

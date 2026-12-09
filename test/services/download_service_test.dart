@@ -297,4 +297,39 @@ void main() {
       expect(sameNameButReal.existsSync(), isTrue);
     });
   });
+
+  group('DownloadService.resumeStartFor', () {
+    test('本地临时文件长度与记录一致时从该位置续传', () {
+      expect(
+        DownloadService.resumeStartFor(receivedBytes: 1024, localLength: 1024),
+        1024,
+      );
+    });
+
+    test('长度不一致时放弃续传，改为从头下载', () {
+      expect(
+        DownloadService.resumeStartFor(receivedBytes: 1024, localLength: 512),
+        isNull,
+      );
+      expect(
+        DownloadService.resumeStartFor(receivedBytes: 1024, localLength: 2048),
+        isNull,
+      );
+    });
+
+    test('没有临时文件或没有已下载字节时都不带 Range', () {
+      expect(
+        DownloadService.resumeStartFor(receivedBytes: 1024, localLength: null),
+        isNull,
+      );
+      expect(
+        DownloadService.resumeStartFor(receivedBytes: 0, localLength: 0),
+        isNull,
+      );
+      expect(
+        DownloadService.resumeStartFor(receivedBytes: -1, localLength: -1),
+        isNull,
+      );
+    });
+  });
 }

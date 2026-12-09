@@ -245,10 +245,12 @@ class _BrowserTabsSheetState extends State<_BrowserTabsSheet> {
       itemCount: visible.length,
       onReorderItem: service.moveTab,
       buildDefaultDragHandles: false,
-      itemBuilder: (context, index) => ReorderableDragStartListener(
-        key: ValueKey(visible[index].id),
-        index: index,
-        child: _buildTile(context, service, visible[index], activeId),
+      itemBuilder: (context, index) => _buildTile(
+        context,
+        service,
+        visible[index],
+        activeId,
+        dragIndex: index,
       ),
     );
   }
@@ -257,11 +259,13 @@ class _BrowserTabsSheetState extends State<_BrowserTabsSheet> {
     BuildContext context,
     BrowserTabsService service,
     BrowserTab tab,
-    String? activeId,
-  ) {
+    String? activeId, {
+    int? dragIndex,
+  }) {
     final theme = Theme.of(context);
     final selected = tab.id == activeId;
     return ListTile(
+      key: ValueKey(tab.id),
       selected: selected,
       selectedTileColor: theme.colorScheme.primaryContainer.withValues(
         alpha: 0.35,
@@ -297,6 +301,19 @@ class _BrowserTabsSheetState extends State<_BrowserTabsSheet> {
             icon: const Icon(Symbols.close_rounded, size: 20),
             onPressed: () => _closeTab(context, tab, wasActive: selected),
           ),
+          // 拖拽只从把手开始：整行都能拖会让列表没法上下滑动。
+          if (dragIndex != null)
+            ReorderableDragStartListener(
+              index: dragIndex,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Icon(
+                  Symbols.drag_handle_rounded,
+                  size: 20,
+                  color: theme.colorScheme.outline,
+                ),
+              ),
+            ),
         ],
       ),
       onTap: () {

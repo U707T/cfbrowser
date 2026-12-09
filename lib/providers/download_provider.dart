@@ -459,13 +459,24 @@ class DownloadNotifier extends StateNotifier<List<DownloadItem>> {
   /// 继续一个已暂停的下载。
   ///
   /// 用 Range 从已写入的字节数续传；临时文件被系统清理时退回重新下载，
-  /// 不会把不完整的数据冒充成完成文件。
+  /// 不会把不完整的数据冒充成完成文件。暂停得太早（一个字节都没写）时
+  /// 没有可续传的位置，同样直接重新下载，避免点了没反应。
   Future<void> resume(DownloadItem item) async {
-    if (!item.canResume) return;
+    if (item.status != DownloadItemStatus.paused) return;
     final id = item.id;
     if (!state.any(
       (entry) => entry.id == id && entry.status == DownloadItemStatus.paused,
     )) {
+      return;
+    }
+
+    if (!item.canResume) {
+      removeById(id);
+      await startDownload(
+        url: item.url,
+        suggestedFilename: item.fileName,
+        mimeType: item.mimeType,
+      );
       return;
     }
 

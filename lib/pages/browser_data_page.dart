@@ -70,6 +70,8 @@ class _BrowserDataPageState extends ConsumerState<BrowserDataPage> {
     );
     if (confirmed != true || !mounted) return;
 
+    // 容器必须在任何 await 之前取好：清 Cookie 之后本页可能已被重建/销毁。
+    final container = ProviderScope.containerOf(context, listen: false);
     setState(() => _clearing = true);
     final errors = <String>[];
     final unsupported = <String>[];
@@ -80,7 +82,7 @@ class _BrowserDataPageState extends ConsumerState<BrowserDataPage> {
           if (result == BrowserDataClearResult.unsupported) {
             unsupported.add('Cookie');
           } else {
-            await _resetForumSession();
+            await _resetForumSession(container);
           }
         } catch (e) {
           errors.add('Cookie：$e');
@@ -127,8 +129,7 @@ class _BrowserDataPageState extends ConsumerState<BrowserDataPage> {
 
   /// 清掉 Cookie 后，论坛的本地登录态也要一起收敛，否则界面会显示
   /// “已登录”但请求全部 403/需要重新验证。
-  Future<void> _resetForumSession() async {
-    final container = ProviderScope.containerOf(context, listen: false);
+  Future<void> _resetForumSession(ProviderContainer container) async {
     await ref.read(discourseServiceProvider).logout(callApi: false);
     await AppStateRefresher.resetForLogout(container);
     CookieStoreObserver.instance.notifyExternalChange();

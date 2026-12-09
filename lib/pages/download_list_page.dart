@@ -273,6 +273,43 @@ class _DownloadListPageState extends ConsumerState<DownloadListPage> {
   /// 下载目录 / 另存为」让用户按需把副本放到自己能找到的地方 —— 与导出文章
   /// 的去向选择同一套语义。
   Future<void> _showItemActions(DownloadItem item) async {
+    // 暂停项没有可打开的成品文件，但必须能从这里移除记录（否则只能先继续
+    // 下载再取消）；其它未完成状态没有可执行的菜单动作。
+    if (item.status == DownloadItemStatus.paused) {
+      await AppBottomSheet.show<void>(
+        context: context,
+        title: item.fileName,
+        contentPadding: EdgeInsets.zero,
+        builder: (ctx) => Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Symbols.play_arrow_rounded),
+              title: const Text('继续下载'),
+              onTap: () {
+                Navigator.pop(ctx);
+                unawaited(ref.read(downloadProvider.notifier).resume(item));
+              },
+            ),
+            ListTile(
+              leading: Icon(
+                Symbols.playlist_remove_rounded,
+                color: Theme.of(ctx).colorScheme.error,
+              ),
+              title: Text(
+                '移除记录（丢弃已下载的部分）',
+                style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+              ),
+              onTap: () {
+                Navigator.pop(ctx);
+                ref.read(downloadProvider.notifier).removeById(item.id);
+              },
+            ),
+          ],
+        ),
+      );
+      return;
+    }
     if (item.status != DownloadItemStatus.completed) return;
     if (!File(item.savePath).existsSync()) {
       ToastService.showError(S.current.myBrowser_fileNotFound);

@@ -288,8 +288,9 @@ class DownloadService {
 
   /// 断点续传的单连接实现：Range 请求 + 追加写入临时文件。
   ///
-  /// 服务端返回 200（不支持 Range）时先把临时文件截断，再从头写入；这样
-  /// 「继续」在极端情况下退化成重新下载，而不是拼出坏文件。
+  /// 续传起点在发请求之前就定好：本地临时文件长度与记录不一致（被清理、写盘
+  /// 失败）时直接不带 `Range` 重新下载，避免「206 响应从 N 开始、却写到 0」
+  /// 这种拼坏文件的情况。服务端返回 200（不支持 Range）时同样从头写入。
   Future<void> _downloadResumable({
     required String url,
     required String temporaryPath,
@@ -297,12 +298,26 @@ class DownloadService {
     required void Function(int received, int total) onProgress,
     CancelToken? cancelToken,
   }) async {
+    final file = File(temporaryPath);
+    final exists = await file.exists();
+    if (!exists) {
+      await file.create(recursive: true);
+    }
+    final localLength = exists ? await file.length() : null;
+    final start = resumeStartFor(
+      receivedBytes: resumeFrom,
+      localLength: localLength,
+    );
+
     final response = await _dio.get<ResponseBody>(
       url,
       cancelToken: cancelToken,
       options: Options(
         responseType: ResponseType.stream,
-        headers: {'Range': 'bytes=$resumeFrom-', 'Accept-Encoding': 'identity'},
+        headers: {
+          if (start != null) 'Range': 'bytes=$start-',
+          'Accept-Encoding': 'identity',
+        },
         extra: const {'skipCsrf': true, 'skipAuthCheck': true},
         validateStatus: (code) => code != null && code >= 200 && code < 400,
         receiveTimeout: const Duration(minutes: 3),
@@ -313,37 +328,41 @@ class DownloadService {
       throw StateError('续传响应为空');
     }
 
-    final resumed = response.statusCode == 206;
-    var start = resumed ? resumeFrom : 0;
-    final file = File(temporaryPath);
-    if (!await file.exists()) {
-      await file.create(recursive: true);
-    }
-    // 临时文件长度与记录的续传位置不一致（上次清理/写盘失败）时从头来，
-    // 否则拼出来的文件会有空洞或重复字节。
-    if (start > 0 && await file.length() != start) {
-      start = 0;
-    }
-    final total = _resumeTotalBytes(response, start, resumed);
+    // 没带 Range 却被回了 206 只可能是中间层改写了请求：当作从头下载。
+    final offset = start ?? 0;
+    final resumed = offset > 0 && response.statusCode == 206;
+    final total = _resumeTotalBytes(response, offset, resumed);
     final raf = await file.open(
-      mode: start > 0 ? FileMode.append : FileMode.write,
+      mode: offset > 0 ? FileMode.append : FileMode.write,
     );
     var written = 0;
     try {
-      onProgress(start, total);
+      onProgress(offset, total);
       await for (final chunk in body.stream) {
         if (chunk.isEmpty) continue;
         await raf.writeFrom(chunk);
         written += chunk.length;
-        onProgress(start + written, total);
+        onProgress(offset + written, total);
       }
       await raf.flush();
     } finally {
       await raf.close();
     }
-    if (total > 0 && start + written != total) {
+    if (total > 0 && offset + written != total) {
       throw StateError('续传字节数与 Content-Length 不一致');
     }
+  }
+
+  /// 续传起点：只有「记录里有已下载字节」且「本地临时文件长度正好等于它」
+  /// 才带 Range；否则返回 null，表示从头下载。
+  @visibleForTesting
+  static int? resumeStartFor({
+    required int receivedBytes,
+    required int? localLength,
+  }) {
+    if (receivedBytes <= 0) return null;
+    if (localLength == null || localLength != receivedBytes) return null;
+    return receivedBytes;
   }
 
   /// 续传响应的文件总长度：206 用 `Content-Range` 的总数，200 用
