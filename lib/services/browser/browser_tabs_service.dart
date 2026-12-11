@@ -391,13 +391,25 @@ class BrowserTabsService {
     if (cleanUrl.isEmpty) return;
 
     if (!_isWebUrl(cleanUrl)) {
+      // 非 http(s) 文档（about:blank、blob、file）不进 URL 级历史，但当前
+      // 地址必须跟着走：否则切标签回来还是旧页面，后退/前进也继续沿着
+      // 一条陈旧的历史走。
       final cleanTitle = title?.trim() ?? '';
-      if (cleanTitle.isNotEmpty && cleanTitle != tab.title) {
-        _replaceAt(
-          index,
-          tab.copyWith(title: cleanTitle, updatedAt: DateTime.now()),
-        );
+      final urlChanged = tab.url != cleanUrl;
+      if (!urlChanged && (cleanTitle.isEmpty || cleanTitle == tab.title)) {
+        return;
       }
+      _replaceAt(
+        index,
+        tab.copyWith(
+          url: cleanUrl,
+          title: cleanTitle.isNotEmpty
+              ? cleanTitle
+              : (urlChanged ? '' : tab.title),
+          scrollY: urlChanged ? 0 : tab.scrollY,
+          updatedAt: DateTime.now(),
+        ),
+      );
       return;
     }
 

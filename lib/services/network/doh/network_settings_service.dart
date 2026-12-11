@@ -1338,6 +1338,10 @@ class NetworkSettingsService {
     try {
       if (_rustProxyService.isRunning) {
         restartPhase.value = GatewayRestartPhase.stopping;
+        // 先让 WebView 回到直连：stop → start 之间端口上没人监听，这段时间
+        // 里的任何导航都是 ERR_PROXY_CONNECTION_FAILED（重启还可能换端口）。
+        // start 成功后 _applyProxyState 会按新端口重新下发。
+        await _clearWebViewProxy();
         await _rustProxyService.stop();
       }
       restartPhase.value = GatewayRestartPhase.starting;
@@ -1434,7 +1438,13 @@ class NetworkSettingsService {
       return;
     }
     final port = _activeProxyPort;
-    if (port == null) return;
+    if (port == null) {
+      // 网关刚停 / 端口还没回填：不能什么都不做，否则 WebView 继续指着一个
+      // 已经没人监听的端口（换了端口同理），此后每次跳转都是
+      // ERR_PROXY_CONNECTION_FAILED。
+      await _clearWebViewProxy();
+      return;
+    }
 
     if (Platform.isWindows) {
       try {
@@ -1461,14 +1471,25 @@ class NetworkSettingsService {
       return;
     }
 
+    // 先置位再下发：setProxyOverride 抛异常时系统里也可能已经部分生效，
+    // 若标志还是 false，后面的 _clearWebViewProxy 会直接「认为没设过」，
+    // 把一份指向已停网关的全局代理永久留在系统里。
+    _webViewProxySet = true;
     try {
       await inappwebview.ProxyController.instance().setProxyOverride(
         settings: inappwebview.ProxySettings(
-          proxyRules: [inappwebview.ProxyRule(url: 'http://127.0.0.1:$port')],
+          proxyRules: [
+            inappwebview.ProxyRule(
+              url: 'http://127.0.0.1:$port',
+              // 只代理 https：Rust 网关只实现 https 语义的转发（把请求行
+              // 重写成 https://…，上游按 TLS 拨号），明文 http 请求进网关
+              // 必然握手失败回 502。http 站点直连，既正确又省一次本地往返。
+              schemeFilter: inappwebview.ProxySchemeFilter.MATCH_HTTPS,
+            ),
+          ],
         ),
       );
-      _webViewProxySet = true;
-      debugPrint('[DOH] WebView 代理已设置 -> 127.0.0.1:$port');
+      debugPrint('[DOH] WebView 代理已设置（https）-> 127.0.0.1:$port');
       // Linux：代理每次启动叶子证书都会换，设代理的同时重新放行
       await ProxyLeafTrust.preallowProxyLeaves();
     } catch (e) {

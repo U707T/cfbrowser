@@ -291,7 +291,11 @@ class _GatewayAdapterWrapper implements HttpClientAdapter {
         final savedHost = options.headers['Host'];
 
         // 改写为明文 HTTP 指向 localhost gateway
-        options.headers['Host'] = uri.host;
+        // Host 必须带上非默认端口：网关按 Host 头决定上游 host:port，只写
+        // 域名会把 https://host:8443 的请求打到 443。
+        options.headers['Host'] = uri.port == 443
+            ? uri.host
+            : '${uri.host}:${uri.port}';
         final gatewayUri = Uri(
           scheme: 'http',
           host: '127.0.0.1',

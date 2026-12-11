@@ -57,19 +57,54 @@ void main() {
   });
 
   group('覆盖域名（钉住出口）', () {
-    test('范围原样下发即可（子域由核心按后缀覆盖）', () {
+    test('默认范围全部下发：linux.do / ldstatic.com 的子域由核心按后缀覆盖', () {
       final covered = BrowserScopeService.instance.coveredHosts;
       expect(covered, containsAll(['linux.do', 'ldstatic.com']));
       // 不再手工枚举子域：核心 f584d0e 起 extra_covered_hosts 按子域后缀匹配
       expect(covered, isNot(contains('cdn.ldstatic.com')));
     });
 
-    test('契约：范围里的每个域名都必须在覆盖域名里，否则只解密不加速', () {
-      for (final host in BrowserScopeService.instance.mitmHosts) {
+    test('用户新增的非 CF 域名只做 MITM，不下发成覆盖域名', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final prefs = await SharedPreferences.getInstance();
+      final service = BrowserScopeService.instance;
+      try {
+        await service.setMitmHosts([
+          ...BrowserScopeService.defaultHosts,
+          'example.com',
+        ], prefs: prefs);
+
+        expect(service.mitmHosts, contains('example.com'));
         expect(
-          BrowserScopeService.instance.coveredHosts,
-          contains(host),
-          reason: '$host 在加速范围里但没有交给 Rust 当覆盖域名',
+          service.coveredHosts,
+          isNot(contains('example.com')),
+          reason:
+              '覆盖域名在 Rust 侧只保留 CF 网段答案并优先连赢家 IP；'
+              '非 CF 站点被当成 DNS 投毒，加进范围后整个域名打不开',
+        );
+        // 默认的 CF 域名不受影响
+        expect(service.coveredHosts, contains('linux.do'));
+      } finally {
+        await service.setMitmHosts(
+          BrowserScopeService.defaultHosts,
+          prefs: prefs,
+        );
+      }
+    });
+
+    test('覆盖域名始终是加速范围的子集', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final prefs = await SharedPreferences.getInstance();
+      final service = BrowserScopeService.instance;
+      try {
+        await service.setMitmHosts(['linux.do', 'example.com'], prefs: prefs);
+        for (final host in service.coveredHosts) {
+          expect(service.mitmHosts, contains(host));
+        }
+      } finally {
+        await service.setMitmHosts(
+          BrowserScopeService.defaultHosts,
+          prefs: prefs,
         );
       }
     });

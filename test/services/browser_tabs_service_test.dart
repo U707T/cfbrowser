@@ -69,6 +69,29 @@ void main() {
     expect(tab.canGoForward, isFalse);
   });
 
+  test('非 http(s) 文档只更新当前地址，不进 URL 历史', () {
+    final tab = service.create(url: 'https://example.com/a');
+    service.recordNavigation(tab.id, 'about:blank', title: '空白页');
+
+    final current = service.byId(tab.id)!;
+    // 地址必须跟着走：否则切标签回来还是旧页面，后退/前进继续沿陈旧历史。
+    expect(current.url, 'about:blank');
+    expect(current.title, '空白页');
+    expect(current.history, <String>['https://example.com/a']);
+    expect(current.historyIndex, 0);
+    expect(current.scrollY, 0);
+  });
+
+  test('跨域跳转时不再沿用上一页标题', () {
+    final tab = service.create(url: 'https://linux.do/', title: 'L 站');
+    // onUpdateVisitedHistory 不带标题（新文档的标题还没到）
+    service.recordNavigation(tab.id, 'https://example.com/x');
+    expect(service.byId(tab.id)!.title, isEmpty);
+
+    service.recordNavigation(tab.id, 'https://example.com/x', title: '示例');
+    expect(service.byId(tab.id)!.title, '示例');
+  });
+
   test('前进到新页面时追加历史，回退/前进只移动指针', () {
     final tab = service.create(url: 'https://example.com/a');
     service.recordNavigation(tab.id, 'https://example.com/b');

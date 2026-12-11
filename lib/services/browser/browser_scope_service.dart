@@ -142,15 +142,26 @@ class BrowserScopeService {
   /// 交给 Rust 的「覆盖域名」（钉住同一个赢家 IP、按地址族亲和、DoH 答案只留
   /// CF 网段）。
   ///
-  /// `extra_covered_hosts` 自 core/doh_proxy f584d0e 起按子域后缀匹配
-  /// （edge_pin.rs `is_covered`），和 `mitm_hosts` 语义一致，所以范围原样下发
-  /// 即可：用户加的 `example.com` 连带 `www.` / `cdn.` 一起被钉住，不用再手工
-  /// 枚举子域（旧实现按精确匹配，漏一个子域就只解密不加速）。
+  /// **只下发确认托管在 Cloudflare 上的域名**（[defaultHosts]）。用户后来加
+  /// 进来的域名不再下发：Rust 侧对覆盖域名有两条硬规则——
+  /// 1) DoH / 系统 DNS 的答案只保留 CF 网段内的地址（`CfScreen`），非 CF 站点
+  ///    会被当成投毒，解析直接失败；
+  /// 2) 有赢家时先连赢家 IP（CF 边缘），非 CF 站点要拿别人的 SNI 去 CF 握手。
   ///
-  /// 不接这一条时，用户加进范围的域名只会被 MITM（解密），不会被钉出口——
-  /// 与设置页「范围内 → ECH → 钉住 CF 边缘 IP」的承诺不符，出口漂移反而更
-  /// 容易触发人机验证。
-  List<String> get coveredHosts => List<String>.unmodifiable(_hosts);
+  /// 两条叠加的结果是「把域名加进加速范围 → 这个域名再也打不开」。用户加的
+  /// 域名仍然留在 [mitmHosts] 里，照常做 MITM/ECH，只是不钉出口。
+  /// `extra_covered_hosts` 自 core/doh_proxy f584d0e 起按子域后缀匹配
+  /// （edge_pin.rs `is_covered`），所以这里给根域即可覆盖子域。
+  List<String> get coveredHosts => List<String>.unmodifiable([
+    for (final host in _hosts)
+      if (_isCloudflareHosted(host)) host,
+  ]);
+
+  /// 是否确定托管在 Cloudflare（钉出口只对这类域名安全）。
+  static bool _isCloudflareHosted(String host) {
+    final h = host.toLowerCase();
+    return defaultHosts.any((base) => h == base || h.endsWith('.$base'));
+  }
 
   /// 归一化：去协议、去端口、去路径、小写、去重、保序
   static List<String> normalizeAll(Iterable<String> raw) {

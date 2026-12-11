@@ -151,6 +151,18 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   bool _isLoading = true;
   String _currentUrl = '';
   String _currentTitle = '';
+
+  /// 最近一次 [onLoadStart] 收到的地址。
+  ///
+  /// `_currentUrl` 会被 onLoadStop / onUpdateVisitedHistory 改写，跨域重定向
+  /// 失败时错误回调里的 URL 与它可能对不上，于是错误被吞掉（不出错误页、
+  /// 空白页、失败地址还被当正常访问写进历史）。判定失败归属要用跳转发起时
+  /// 的地址，所以单独记一份。
+  String _lastStartedUrl = '';
+
+  /// WebView 还没创建完时用户就要求打开的地址（新标签首帧点书签/快捷入口、
+  /// 错误页重试）。以前这种情况直接丢弃，表现为「点了没有任何反应」。
+  String? _pendingLoadUrl;
   double _progress = 0;
   bool _canGoBack = false;
   bool _canGoForward = false;
@@ -191,6 +203,28 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   /// 同一 URL 可能在历史里出现多次（A→B→A），只比较 URL 会把前进记成
   /// 后退、指针落到错误的旧项，因此必须把方向一起带下来。
   bool _pendingTraversalBack = true;
+
+  /// 历史遍历标记的过期定时器。
+  Timer? _pendingTraversalExpiry;
+
+  /// 落地标记只等这么久：跨域重定向会改写落地 URL，标记一旦永远匹配不上
+  /// 就会悬挂，之后一次普通导航被误判成历史遍历，标签历史指针落到错误的
+  /// 旧项（表现为前进按钮消失、前进跳到别的页面）。
+  static const Duration _traversalExpiry = Duration(seconds: 10);
+
+  void _armTraversalExpiry() {
+    _pendingTraversalExpiry?.cancel();
+    _pendingTraversalExpiry = Timer(_traversalExpiry, () {
+      _pendingTraversalTarget = null;
+      _pendingTraversalExpiry = null;
+    });
+  }
+
+  void _clearPendingTraversal() {
+    _pendingTraversalTarget = null;
+    _pendingTraversalExpiry?.cancel();
+    _pendingTraversalExpiry = null;
+  }
 
   /// Android 预测返回手势接管。
   ///
@@ -406,6 +440,8 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     _predictiveBack.dispose();
     _sessionTokenReconcileTimer?.cancel();
     _sessionTokenReconcileTimer = null;
+    _pendingTraversalExpiry?.cancel();
+    _pendingTraversalExpiry = null;
 
     // 关页前最后对一次账：页面里最后几次 XHR 的轮换结果要交给 authority
     final use = _webViewUse;
@@ -782,6 +818,17 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     // setSettings 会整份替换设置，这里必须把 URL 拦截重新打开，
     // 否则切一次桌面版后应用链接确认框就失效了。
     settings.useShouldOverrideUrlLoading = true;
+    // Android 的插件实现是「先拦下、等 Dart 回 ALLOW 再用 loadUrl 重发」
+    // （InAppWebViewClient.shouldOverrideUrlLoading 对主框架直接 return
+    // true，ALLOW 时走 webView.loadUrl(url, headers)）。也就是说每次主框架
+    // 导航都会被取消重发一次：
+    // - POST 表单（SSO form_post、支付/授权回跳）丢掉请求体，退化成 GET，
+    //   目标站 400/405；
+    // - 重发期间页面不动、地址栏不变，看起来就是「点了链接没反应」。
+    // 让 http(s)/about/data/blob 同步放行，拦截回调只留给应用链接确认。
+    if (io.Platform.isAndroid) {
+      settings.regexToAllowSyncUrlLoading = r'(?i)^(https?|about|data|blob):.*';
+    }
     if (widget.allowPopups) {
       // 只认用户手势触发的 window.open；不开
       // javaScriptCanOpenWindowsAutomatically，避免广告自动弹窗刷屏。
@@ -1253,7 +1300,17 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                               );
                             });
                             // 渲染进程退出后重建：接着打开刚才的页面。
-                            final initialUrl = _currentUrl;
+                            // 创建完成前用户点过地址栏/书签/重试时，以那次请求
+                            // 为准（以前直接丢弃，表现为点了没反应）。
+                            final pending = _pendingLoadUrl;
+                            _pendingLoadUrl = null;
+                            final initialUrl = pending ?? _currentUrl;
+                            if (pending != null) {
+                              _currentUrl = pending;
+                              _currentTitle = '';
+                              _loadFailure = null;
+                              _lastStartedUrl = pending;
+                            }
                             // 弹窗的页面由网页自己往窗口里塞，不能在这里再 load 一次。
                             if (!_isPopup && initialUrl.isNotEmpty) {
                               // 站内页面先把本地代理从待命唤醒，再做 cookie
@@ -1298,6 +1355,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                             if (_isAcceleratedUrl(urlString)) {
                               unawaited(_ensureGatewayStarted(urlString));
                             }
+                            _lastStartedUrl = urlString;
                             _ensureWebViewUse(urlString);
                             _syncSessionReconcileTimer(urlString);
                             setState(() {
@@ -1475,7 +1533,11 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                                 if (urlString != null && urlString.isNotEmpty) {
                                   _recordNavigation(
                                     urlString,
-                                    title: pageTitle ?? _currentTitle,
+                                    // 新文档的 onTitleChanged 还没到，不能把上
+                                    // 一页的标题带进来：服务层「URL 变了就清标
+                                    // 题」会被这里的旧标题顶掉，跨域跳转后标签
+                                    // 列表一直显示站内旧标题。
+                                    title: traversal ? pageTitle : null,
                                   );
                                 }
                               },
@@ -1490,15 +1552,20 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                             if (!mounted || _controller != controller) return;
                             if (request.isForMainFrame == false) return;
                             final failedUrl = request.url.toString();
-                            // 上一次导航的失败回调可能在新的导航开始后才到，
-                            // 与当前地址对不上就不算这次的错。
-                            if (_currentUrl.isNotEmpty &&
-                                failedUrl != _currentUrl) {
-                              return;
-                            }
+                            // 只认「这一次导航」的失败：除了 `_currentUrl`，
+                            // 还要比对本次 onLoadStart 的地址。跨域重定向后
+                            // `_currentUrl` 可能还停在上一跳，旧逻辑会把错误
+                            // 整条吞掉——没有错误页、页面空白，失败地址还被
+                            // 当成一次正常访问写进历史（站外跳转打不开的主因）。
+                            final belongs =
+                                failedUrl.isNotEmpty &&
+                                (failedUrl == _lastStartedUrl ||
+                                    failedUrl == _currentUrl);
+                            if (!belongs) return;
                             setState(() {
                               _isLoading = false;
                               _historyStateSettled = true;
+                              if (failedUrl.isNotEmpty) _currentUrl = failedUrl;
                               _loadFailure = _LoadFailure(
                                 url: failedUrl,
                                 message: error.description,
@@ -2036,6 +2103,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
       if (!mounted || controller != _controller) return;
       _pendingTraversalTarget = target;
       _pendingTraversalBack = back;
+      _armTraversalExpiry();
       if (nativeTarget == target) {
         if (back) {
           await controller.goBack();
@@ -2046,7 +2114,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
         await controller.loadUrl(urlRequest: URLRequest(url: WebUri(target)));
       }
     } catch (_) {
-      _pendingTraversalTarget = null;
+      _clearPendingTraversal();
       if (mounted) ToastService.showError('页面切换失败，请重试');
     } finally {
       _traversing = false;
@@ -2060,7 +2128,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   void _recordNavigation(String url, {String? title}) {
     final traversal = url == _pendingTraversalTarget;
     final traversalBack = traversal ? _pendingTraversalBack : null;
-    if (traversal) _pendingTraversalTarget = null;
+    if (traversal) _clearPendingTraversal();
     _tabs.recordNavigation(
       _tabId,
       url,
@@ -2564,13 +2632,26 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     InAppWebViewController controller,
     CreateWindowAction action,
   ) async {
-    if (!mounted || _controller != controller || action.hasGesture == false)
+    final url = action.request.url?.toString() ?? '';
+    if (!mounted || _controller != controller) return false;
+    if (action.hasGesture == false) {
+      // 没有用户手势（Promise / 异步回调里的 window.open、WebView2 的
+      // IsUserInitiated=false）时插件不会再建窗。以前这里直接 return false，
+      // 用户看到的就是「点了站外链接完全没反应」：有地址就在当前标签打开，
+      // 没地址就明确提示被拦截，不要静默丢弃。
+      if (url.isNotEmpty && url != 'about:blank') {
+        unawaited(_navigateToUrl(url));
+        ToastService.showInfo('已阻止弹窗，改在当前标签打开');
+      } else {
+        ToastService.showInfo('网页尝试打开新窗口，已被拦截');
+      }
       return false;
+    }
     unawaited(
       Navigator.of(context).push(
         MaterialPageRoute(
           builder: (_) => WebViewPage(
-            url: action.request.url?.toString() ?? '',
+            url: url,
             allowPopups: true,
             windowId: action.windowId,
             openerTabId: _tabId,
@@ -2612,14 +2693,11 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
       if (scheme == 'http' || scheme == 'https') {
         final urlString = url.toString();
         if (_isAcceleratedUrl(urlString)) {
-          if (navigationAction.isForMainFrame) {
-            await _ensureGatewayStarted(urlString);
-            if (!mounted || _controller != controller) {
-              return NavigationActionPolicy.CANCEL;
-            }
-          } else {
-            unawaited(_ensureGatewayStarted(urlString));
-          }
+          // 不在拦截回调里 await 网关：standbyExitTimeout 最长 15s，而
+          // 这个回调返回前导航根本没开始（Android 上是「先拦下再重发」），
+          // 表现就是点了链接没反应、地址栏还停在旧地址。网关启动交给
+          // onLoadStart / onWebViewCreated / _navigateToUrl 的既有路径。
+          unawaited(_ensureGatewayStarted(urlString));
         }
         if (navigationAction.isForMainFrame) _ensureWebViewUse(urlString);
       }
@@ -2742,14 +2820,18 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     if (url.isEmpty) return;
     final controller = _controller;
     if (controller == null) {
-      if (webViewRenderGone && mounted) {
-        setState(() {
-          _currentUrl = url;
-          _currentTitle = '';
-          _loadFailure = null;
-        });
-        reloadAfterRenderGone();
-      }
+      if (!mounted) return;
+      // WebView 还没建好（混合合成首帧、切标签转场中）或渲染进程刚退出：
+      // 把这次请求挂到创建流程上。以前这里直接 return，用户点书签/快捷
+      // 入口/错误页「重试」毫无反应，地址栏还显示旧内容。
+      setState(() {
+        _pendingLoadUrl = url;
+        _currentUrl = url;
+        _currentTitle = '';
+        _loadFailure = null;
+        _lastStartedUrl = url;
+      });
+      if (webViewRenderGone) reloadAfterRenderGone();
       return;
     }
     try {
@@ -2758,7 +2840,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
         if (!mounted || _controller != controller) return;
       }
       _ensureWebViewUse(url);
-      _pendingTraversalTarget = null;
+      _clearPendingTraversal();
       await controller.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
     } catch (e) {
       debugPrint('[WebViewPage] 地址栏加载失败: $e');
