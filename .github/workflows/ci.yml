@@ -47,6 +47,10 @@ jobs:
         run: dart run tool/project_prep.dart app
 
       # devtools_extension 是独立包（不参与 App 构建），排除掉
+      # 版本号必须与 tag 一致（硬门禁）；亮点文件只提示不阻断——tool/release.dart:64-74
+      # 的口径是「缺亮点只警告、CI 回退全量 commit 明细」。此处若硬失败，tag 已经
+      # push 出去了，build 与 Create release 都不会执行，而重跑 release.dart 又会因
+      # 「Tag 已存在」直接退出，只能手工补文件后 rerun。
       - name: Check release version
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -54,7 +58,11 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^version: \([^+]*\).*/\1/p' pubspec.yaml)
           test "$RELEASE_TAG" = "v$VERSION"
-          test -s "highlights/$RELEASE_TAG.md"
+          if [ -s "highlights/$RELEASE_TAG.md" ]; then
+            echo "发行说明: highlights/$RELEASE_TAG.md"
+          else
+            echo "::warning::缺少 highlights/$RELEASE_TAG.md，Release 正文回退为 GitHub 自动生成的全量 commit 明细"
+          fi
 
       - name: Analyze
         run: flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib test
@@ -249,6 +257,11 @@ jobs:
           files: |
             cfbrowser-arm64-v8a.apk
             cfbrowser-arm64-v8a.apk.sha256
-          body_path: highlights/${{ github.ref_name }}.md
+          # 有亮点文件就用它；缺文件时留空，交给 generate_release_notes 生成全量明细
+          # （与 tool/release.dart 的「缺亮点不挡发版」一致）
+          body_path: ${{ hashFiles(format('highlights/{0}.md', github.ref_name)) != '' && format('highlights/{0}.md', github.ref_name) || '' }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref, '-rc') || contains(github.ref, '-beta') }}
+          # 预发布判定与 tool/release.dart 的语义一致：版本号只允许 x.y.z 或
+          # x.y.z-<preid>（alpha/rc/beta 及自定义），tag 带 `-` 即预发布。原实现只认
+          # -rc/-beta，v1.7.0-alpha.0 一类 tag 会被发成正式版并被 GitHub 标为 Latest。
+          prerelease: ${{ contains(github.ref_name, '-') }}
