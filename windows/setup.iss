@@ -1,5 +1,5 @@
 #define MyAppName "FluxDO"
-#define MyAppExeName "fluxdo.exe"
+#define MyAppExeName "cfbrowser.exe"
 #define MyAppPublisher "FluxDO"
 #define MyAppURL "https://github.com/lingyan000/fluxdo"
 
