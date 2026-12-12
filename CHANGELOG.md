@@ -2,6 +2,14 @@
 
 所有版本的变更记录。beta / rc 版本在 stable 发版时会折叠并入对应 stable 版本。
 
+## [1.6.3] - 2026-12-12
+
+- Windows 安装脚本改为按实际产物 `cfbrowser.exe` 打包：开始菜单/桌面快捷方式、卸载图标、装完启动与覆盖安装的 `taskkill` 不再指向不存在的 `fluxdo.exe`；`fluxdo_url_scheme.reg` 的 scheme 处理程序从 `C:\Program Files\cfluxdo\cfluxdo.exe` 修正到 `{autopf}\FluxDO\cfbrowser.exe`。
+- CI 的预发布判定补全：原来只认 `-rc` / `-beta`，`alpha` 与自定义 preid 的 tag 会被发成正式 Release 并被 GitHub 标为 Latest；现在按 tag 里的 `-` 语义判断，与 `tool/release.dart` 的 preid 集合一致。
+- 发版不再被发行说明硬门禁挡住：`highlights/<tag>.md` 缺失时降级为警告，Release 正文回退为 GitHub 自动生成的全量 commit 明细，与 `release.dart`「缺亮点不挡发版」的口径统一。
+- 修复断点续传产出损坏文件：服务端忽略 `Range` 回 200 时，整份内容不再被追加到已下载字节之后（旧逻辑按 `start + Content-Length` 记账，让结尾校验恒成立，错位文件被当成下载完成）；现在只接受 206 且 `Content-Range` 起点一致的响应，否则截断重下，总长度按实际写入计算。
+- Linux 侧 WebView 回调补上存活护栏：`BaseCallbackResult` 增加 `aliveGuard`，`InAppWebView` 析构首行置位，14 处回调创建点全部接上，关掉内置网页后迟到的 Dart 回执不再写进已释放对象（段错误崩溃，本机无 Linux 工具链未编译验证）。
+
 ## [1.6.2] - 2026-12-11
 
 - 修复网页内域名跳转：Android 不再把每个主框架导航「先拦下再用 GET 重发」，跨域 POST 回跳（SSO / 授权 / 支付）不再变成空 GET；拦截回调也不再等本地网关启动（最长 15 秒），点链接不再长期无反应。
