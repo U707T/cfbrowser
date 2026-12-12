@@ -379,9 +379,26 @@ class DownloadService {
       await body.stream.listen(null).cancel();
       return false;
     }
+    if (requestedStart == null) {
+      // 不带 Range 的请求应当拿到整份内容：200，或至少是从 0 开始的分段。
+      // 其它情况（3xx / 204 / 206 但起点不是 0）说明这不是完整文件，按
+      // Content-Length 记账会把半截内容当成下载成功，直接判失败。
+      final isFullResponse =
+          response.statusCode == 200 ||
+          (response.statusCode == 206 && rangeStart == 0);
+      if (!isFullResponse) {
+        await body.stream.listen(null).cancel();
+        throw StateError('重下响应不是完整内容（HTTP ${response.statusCode}）');
+      }
+    }
 
     final offset = resumed ? requestedStart! : 0;
-    final total = _resumeTotalBytes(response, offset: offset, resumed: resumed);
+    final total = _resumeTotalBytes(
+      response,
+      offset: offset,
+      // 206 的总数取 Content-Range，区间体可能只是其中一段，不能按它记账。
+      fromRange: response.statusCode == 206,
+    );
     // resumed 为 false 时用 write 模式打开，写入前就把旧内容截断。
     final raf = await file.open(
       mode: resumed ? FileMode.append : FileMode.write,
@@ -417,15 +434,17 @@ class DownloadService {
     return receivedBytes;
   }
 
-  /// 续传响应的文件总长度：206 用 `Content-Range` 的总数；服务端忽略 Range
-  /// 回 200 时响应体是整份内容、按从 0 开始写入，总长度就是 `Content-Length`，
+  /// 响应声明的完整文件长度：206 用 `Content-Range` 的总数（区间体可能只是其中
+  /// 一段，必须用总数核对）；其余情况用「写入起点 + Content-Length」。
+  ///
+  /// 服务端忽略 Range 回 200 时写入起点是 0，总长度就是 `Content-Length`，
   /// 不能再加上续传起点，否则结尾校验会与实际写入量对不上。
   static int _resumeTotalBytes(
     Response<ResponseBody> response, {
     required int offset,
-    required bool resumed,
+    required bool fromRange,
   }) {
-    if (resumed) {
+    if (fromRange) {
       final contentRange = response.headers.value('content-range');
       if (contentRange != null) {
         final match = RegExp(r'/\s*(\d+)\s*$').firstMatch(contentRange);
