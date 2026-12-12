@@ -1,18 +1,25 @@
 Windows Registry Editor Version 5.00
 
-; cfluxdo URL Scheme Registration
-; 双击此文件或在安装程序中导入以注册 fluxdo:// URL scheme
+; fluxdo:// / discourse:// 的注册说明与手工排查样例。
+;
+; 实际注册由应用在启动时完成：lib/main.dart:310 ->
+; lib/services/windows_protocol_registrar_io.dart:12-41 按 Platform.resolvedExecutable
+; 写入 HKCU\Software\Classes\fluxdo 与 HKCU\Software\Classes\discourse，免管理员、
+; 幂等，升级或移动安装目录后会自动修正路径。安装程序不需要导入本文件。
+;
+; 下面保留一份手写样例，用于排查 scheme 被其它程序抢走、或没有正常运行时注册的情况。
+; 导入前必须把 <EXE_PATH> 换成实际的绝对路径（setup.iss 的 DefaultDirName 是
+; {autopf}\FluxDO，普通用户安装即 %LOCALAPPDATA%\Programs\FluxDO\cfbrowser.exe，
+; 管理员安装即 C:\Program Files\FluxDO\cfbrowser.exe）。未替换占位符时请勿导入，
+; 否则会登记成一个不存在的程序；discourse 需要另建一份同样的键。
 
 [HKEY_CURRENT_USER\Software\Classes\fluxdo]
-@="URL:cfluxdo Protocol"
+@="URL:fluxdo Protocol"
 "URL Protocol"=""
 
 [HKEY_CURRENT_USER\Software\Classes\fluxdo\shell]
 
 [HKEY_CURRENT_USER\Software\Classes\fluxdo\shell\open]
 
-; 安装目录由 setup.iss 的 DefaultDirName={autopf}\FluxDO 决定:
-; 管理员安装为 C:\Program Files\FluxDO,普通用户安装为 %LOCALAPPDATA%\Programs\FluxDO。
-; 下面按管理员安装路径填写,与实际安装位置不同时请自行改写。
 [HKEY_CURRENT_USER\Software\Classes\fluxdo\shell\open\command]
-@="\"C:\\Program Files\\FluxDO\\cfbrowser.exe\" \"%1\""
+@="\"<EXE_PATH>\" \"%1\""
