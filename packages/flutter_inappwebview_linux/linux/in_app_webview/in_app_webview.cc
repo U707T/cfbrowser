@@ -359,6 +359,10 @@ void InAppWebView::AttachChannel(FlBinaryMessenger* messenger, const std::string
 InAppWebView::~InAppWebView() {
   debugLog("dealloc InAppWebView");
 
+  // 先给在途回调打招呼：此后到达的 Dart 回执一律丢弃，避免回调里捕获的裸 this
+  // 被写进已析构的对象（与 Windows 侧 aliveGuard 同口径）。
+  alive_guard_->store(false);
+
   CleanupMonitorChangeHandlers();
 
   context_menu_popup_.reset();
@@ -3838,6 +3842,7 @@ gboolean InAppWebView::OnDecidePolicy(WebKitWebView* web_view, WebKitPolicyDecis
       g_object_ref(decision);
       
       auto callback = std::make_unique<WebViewChannelDelegate::NavigationResponseCallback>();
+      callback->aliveGuard = alive_guard_;
       
       callback->nonNullSuccess = [self, decision, is_mime_type_supported](int action) -> bool {
         // NavigationResponseAction: CANCEL=0, ALLOW=1, DOWNLOAD=2
@@ -3967,6 +3972,7 @@ gboolean InAppWebView::OnDecidePolicy(WebKitWebView* web_view, WebKitPolicyDecis
 
       // Create callback to handle the response
       auto callback = std::make_unique<WebViewChannelDelegate::ShouldOverrideUrlLoadingCallback>();
+      callback->aliveGuard = alive_guard_;
       
       // CRITICAL: Set error handler to prevent navigation from being blocked on channel errors
       // Allow navigation on error to prevent page from being stuck
@@ -4077,6 +4083,7 @@ gboolean InAppWebView::OnLoadFailedWithTlsErrors(WebKitWebView* web_view, gchar*
   g_object_ref(web_view);
 
   auto callback = std::make_unique<WebViewChannelDelegate::ServerTrustAuthRequestCallback>();
+  callback->aliveGuard = alive_guard_;
   callback->nonNullSuccess = [web_view, failing_uri, certificate](
       const ServerTrustAuthResponse& response) -> bool {
     if (response.action == ServerTrustAuthResponseAction::PROCEED) {
@@ -4217,6 +4224,7 @@ WebKitWebView* InAppWebView::OnCreateWebView(WebKitWebView* web_view,
       std::make_unique<CreateWindowAction>(navigation_action, windowId, nullptr);
 
   auto callback = std::make_unique<WebViewChannelDelegate::CreateWindowCallback>();
+  callback->aliveGuard = alive_guard_;
 
   callback->nonNullSuccess = [](bool handledByClient) { return !handledByClient; };
 
@@ -4276,6 +4284,7 @@ gboolean InAppWebView::OnScriptDialog(WebKitWebView* web_view, WebKitScriptDialo
     case WEBKIT_SCRIPT_DIALOG_ALERT: {
       auto request = std::make_unique<JsAlertRequest>(url, messageStr, true);
       auto callback = std::make_unique<WebViewChannelDelegate::JsAlertCallback>();
+      callback->aliveGuard = alive_guard_;
 
       auto* pendingDialogs = &self->pending_script_dialogs_;
       int64_t capturedId = dialogId;
@@ -4298,6 +4307,7 @@ gboolean InAppWebView::OnScriptDialog(WebKitWebView* web_view, WebKitScriptDialo
     case WEBKIT_SCRIPT_DIALOG_CONFIRM: {
       auto request = std::make_unique<JsConfirmRequest>(url, messageStr, true);
       auto callback = std::make_unique<WebViewChannelDelegate::JsConfirmCallback>();
+      callback->aliveGuard = alive_guard_;
 
       auto* pendingDialogs = &self->pending_script_dialogs_;
       int64_t capturedId = dialogId;
@@ -4337,6 +4347,7 @@ gboolean InAppWebView::OnScriptDialog(WebKitWebView* web_view, WebKitScriptDialo
 
       auto request = std::make_unique<JsPromptRequest>(url, messageStr, defaultValueStr, true);
       auto callback = std::make_unique<WebViewChannelDelegate::JsPromptCallback>();
+      callback->aliveGuard = alive_guard_;
 
       auto* pendingDialogs = &self->pending_script_dialogs_;
       int64_t capturedId = dialogId;
@@ -4369,6 +4380,7 @@ gboolean InAppWebView::OnScriptDialog(WebKitWebView* web_view, WebKitScriptDialo
 
     case WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM: {
       auto callback = std::make_unique<WebViewChannelDelegate::JsBeforeUnloadCallback>();
+      callback->aliveGuard = alive_guard_;
 
       auto* pendingDialogs = &self->pending_script_dialogs_;
       int64_t capturedId = dialogId;
@@ -4440,6 +4452,7 @@ gboolean InAppWebView::OnPermissionRequest(WebKitWebView* web_view,
   self->pending_permission_requests_[requestId] = request;
 
   auto callback = std::make_unique<WebViewChannelDelegate::PermissionRequestCallback>();
+  callback->aliveGuard = alive_guard_;
 
   auto* pendingRequests = &self->pending_permission_requests_;
   int64_t capturedId = requestId;
@@ -4505,6 +4518,7 @@ gboolean InAppWebView::OnAuthenticate(WebKitWebView* web_view, WebKitAuthenticat
     self->pending_auth_requests_[requestId] = request;
     
     auto callback = std::make_unique<WebViewChannelDelegate::ClientCertRequestCallback>();
+    callback->aliveGuard = alive_guard_;
     
     auto* pendingRequests = &self->pending_auth_requests_;
     int64_t capturedId = requestId;
@@ -4638,6 +4652,7 @@ gboolean InAppWebView::OnAuthenticate(WebKitWebView* web_view, WebKitAuthenticat
   self->pending_auth_requests_[requestId] = request;
 
   auto callback = std::make_unique<WebViewChannelDelegate::HttpAuthRequestCallback>();
+  callback->aliveGuard = alive_guard_;
 
   auto* pendingRequests = &self->pending_auth_requests_;
   int64_t capturedId = requestId;
@@ -7127,6 +7142,7 @@ void InAppWebView::OnDownloadStarted(WebKitNetworkSession* network_session,
 
   // Create callback for async response
   auto callback = std::make_unique<WebViewChannelDelegate::DownloadStartCallback>();
+  callback->aliveGuard = alive_guard_;
 
   // Keep download reference alive during async callback
   g_object_ref(download);
@@ -7740,6 +7756,7 @@ bool InAppWebView::handleScriptMessageWithReply(const std::string& body, WebKitS
         sourceOrigin, requestUrl, isMainFrame, argsJsonStr);
 
     auto callback = std::make_unique<WebViewChannelDelegate::CallJsHandlerCallback>();
+    callback->aliveGuard = alive_guard_;
 
     // Hold a reference to reply for async callback
     webkit_script_message_reply_ref(reply);
@@ -7963,6 +7980,7 @@ void InAppWebView::OnCustomSchemeRequest(WebKitURISchemeRequest* request, gpoint
 
   // Create callback to handle response from Dart
   auto callback = std::make_unique<WebViewChannelDelegate::LoadResourceWithCustomSchemeCallback>();
+  callback->aliveGuard = alive_guard_;
 
   // Set up the nonNullSuccess handler to process the response
   callback->nonNullSuccess = [request](const std::shared_ptr<CustomSchemeResponse>& response) -> bool {

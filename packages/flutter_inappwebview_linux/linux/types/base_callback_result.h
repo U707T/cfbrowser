@@ -3,7 +3,9 @@
 
 #include <flutter_linux/flutter_linux.h>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -61,6 +63,16 @@ class BaseCallbackResult {
     return std::nullopt;
   };
 
+  /**
+   * 所属 WebView 的存活标记（与 windows/types/base_callback_result.h 的
+   * aliveGuard 同一口径）。Dart 侧回执可能在本 WebView 析构之后才送达，
+   * 而 error / nonNullSuccess / nullSuccess / defaultBehaviour / notImplemented
+   * 都捕获了裸 this（见 in_app_webview.cc 的 OnDecidePolicy、OnScriptDialog 等），
+   * 此时继续执行会跳进已释放的内存。拥有者在构造回调时赋值本字段，
+   * 并在自己的析构里置 false，三个入口据此前置拦截。
+   */
+  std::shared_ptr<std::atomic<bool>> aliveGuard;
+
   BaseCallbackResult() = default;
   virtual ~BaseCallbackResult() = default;
 
@@ -69,6 +81,10 @@ class BaseCallbackResult {
    * This should be called from the GAsyncReadyCallback.
    */
   void handleResult(FlValue* value) {
+    // 拥有者已析构：下面的回调不可再触碰，直接丢弃这次回执。
+    if (aliveGuard && !aliveGuard->load()) {
+      return;
+    }
     std::optional<T> result = decodeResult ? decodeResult(value) : std::nullopt;
     bool shouldRunDefaultBehaviour = false;
 
@@ -88,6 +104,9 @@ class BaseCallbackResult {
    * Handle an error result.
    */
   void handleError(const std::string& code, const std::string& message) {
+    if (aliveGuard && !aliveGuard->load()) {
+      return;
+    }
     if (error) {
       error(code, message);
     }
@@ -97,6 +116,9 @@ class BaseCallbackResult {
    * Handle not implemented response.
    */
   void handleNotImplemented() {
+    if (aliveGuard && !aliveGuard->load()) {
+      return;
+    }
     if (defaultBehaviour) {
       defaultBehaviour(std::nullopt);
     }

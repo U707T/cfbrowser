@@ -532,6 +532,13 @@ class InAppWebView {
   // Channel delegate
   std::unique_ptr<WebViewChannelDelegate> channel_delegate_;
 
+  // 回调存活护栏（对齐 windows/types/base_callback_result.h 的 aliveGuard）：
+  // Dart 回执可能在 WebView 析构之后才送达，回调里捕获的裸 this 已悬空。
+  // 创建回调时把本标记赋给 BaseCallbackResult::aliveGuard，析构首行置 false，
+  // 回执入口据此直接返回，不再调用已释放对象的成员。
+  std::shared_ptr<std::atomic<bool>> alive_guard_ =
+      std::make_shared<std::atomic<bool>>(true);
+
   // User content controller
   std::unique_ptr<UserContentController> user_content_controller_;
 
