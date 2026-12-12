@@ -290,7 +290,14 @@ class DownloadService {
   ///
   /// 续传起点在发请求之前就定好：本地临时文件长度与记录不一致（被清理、写盘
   /// 失败）时直接不带 `Range` 重新下载，避免「206 响应从 N 开始、却写到 0」
-  /// 这种拼坏文件的情况。服务端返回 200（不支持 Range）时同样从头写入。
+  /// 这种拼坏文件的情况。
+  ///
+  /// 响应本身也要核对：只有 206 且 `Content-Range` 起点等于请求起点，响应体
+  /// 才是「从 N 开始的剩余部分」，才能追加写入。服务端（或中间层）丢弃
+  /// `Range` 回 200 时响应体是整份内容 —— 旧实现仍按本地 offset 追加，且总长度
+  /// 按 `start + Content-Length` 记账，于是 `offset + written == total` 恒成立，
+  /// 最终产出「前 N 字节 + 完整文件」的错位文件还被当成下载成功。现在拿不到
+  /// 可用的区间响应就截断临时文件、不带 Range 重下一次。
   Future<void> _downloadResumable({
     required String url,
     required String temporaryPath,
@@ -309,13 +316,45 @@ class DownloadService {
       localLength: localLength,
     );
 
+    final wrote = await _writeRangeResponse(
+      url: url,
+      file: file,
+      requestedStart: start,
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
+    if (wrote) return;
+
+    // 上一次响应体用不上（206 的区间起点与请求不符），丢掉进度后整份重下。
+    // 只重试一次：第二次仍拿不到可用响应体就按错误上报，不用循环掩盖服务端行为。
+    onProgress(0, 0);
+    await _writeRangeResponse(
+      url: url,
+      file: file,
+      requestedStart: null,
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
+  }
+
+  /// 发一次（可带 `Range` 的）请求并把响应体写进 [file]。
+  ///
+  /// 返回 false 表示响应体不是「从 [requestedStart] 开始的剩余内容」，已丢弃且
+  /// 未写入任何字节，调用方应不带 Range 重下；返回 true 表示已完整写入。
+  Future<bool> _writeRangeResponse({
+    required String url,
+    required File file,
+    required int? requestedStart,
+    required void Function(int received, int total) onProgress,
+    CancelToken? cancelToken,
+  }) async {
     final response = await _dio.get<ResponseBody>(
       url,
       cancelToken: cancelToken,
       options: Options(
         responseType: ResponseType.stream,
         headers: {
-          if (start != null) 'Range': 'bytes=$start-',
+          if (requestedStart != null) 'Range': 'bytes=$requestedStart-',
           'Accept-Encoding': 'identity',
         },
         extra: const {'skipCsrf': true, 'skipAuthCheck': true},
@@ -328,12 +367,24 @@ class DownloadService {
       throw StateError('续传响应为空');
     }
 
-    // 没带 Range 却被回了 206 只可能是中间层改写了请求：当作从头下载。
-    final offset = start ?? 0;
-    final resumed = offset > 0 && response.statusCode == 206;
-    final total = _resumeTotalBytes(response, offset, resumed);
+    // 只有 206 且 Content-Range 起点与请求一致时响应体才能追加；200（服务端
+    // 忽略 Range）拿到的是整份内容，必须截断后从 0 写入。
+    final rangeStart = _contentRangeStart(response);
+    final resumed =
+        requestedStart != null &&
+        response.statusCode == 206 &&
+        (rangeStart == null || rangeStart == requestedStart);
+    if (requestedStart != null && !resumed && response.statusCode == 206) {
+      // 起点不符的 206 拼不进已有文件，丢弃这段响应体后从头重下。
+      await body.stream.listen(null).cancel();
+      return false;
+    }
+
+    final offset = resumed ? requestedStart! : 0;
+    final total = _resumeTotalBytes(response, offset: offset, resumed: resumed);
+    // resumed 为 false 时用 write 模式打开，写入前就把旧内容截断。
     final raf = await file.open(
-      mode: offset > 0 ? FileMode.append : FileMode.write,
+      mode: resumed ? FileMode.append : FileMode.write,
     );
     var written = 0;
     try {
@@ -351,6 +402,7 @@ class DownloadService {
     if (total > 0 && offset + written != total) {
       throw StateError('续传字节数与 Content-Length 不一致');
     }
+    return true;
   }
 
   /// 续传起点：只有「记录里有已下载字节」且「本地临时文件长度正好等于它」
@@ -365,13 +417,14 @@ class DownloadService {
     return receivedBytes;
   }
 
-  /// 续传响应的文件总长度：206 用 `Content-Range` 的总数，200 用
-  /// `Content-Length`（此时按从 0 开始计算）。
+  /// 续传响应的文件总长度：206 用 `Content-Range` 的总数；服务端忽略 Range
+  /// 回 200 时响应体是整份内容、按从 0 开始写入，总长度就是 `Content-Length`，
+  /// 不能再加上续传起点，否则结尾校验会与实际写入量对不上。
   static int _resumeTotalBytes(
-    Response<ResponseBody> response,
-    int start,
-    bool resumed,
-  ) {
+    Response<ResponseBody> response, {
+    required int offset,
+    required bool resumed,
+  }) {
     if (resumed) {
       final contentRange = response.headers.value('content-range');
       if (contentRange != null) {
@@ -382,8 +435,16 @@ class DownloadService {
     }
     final length = response.headers.value('content-length');
     final parsed = length == null ? null : int.tryParse(length);
-    if (parsed != null && parsed > 0) return start + parsed;
+    if (parsed != null && parsed > 0) return offset + parsed;
     return 0;
+  }
+
+  /// 解析 `Content-Range: bytes 100-199/200` 的区间起点；缺头或格式不符返回 null。
+  static int? _contentRangeStart(Response<ResponseBody> response) {
+    final contentRange = response.headers.value('content-range');
+    if (contentRange == null) return null;
+    final match = RegExp(r'bytes\s+(\d+)-').firstMatch(contentRange);
+    return match == null ? null : int.tryParse(match.group(1)!);
   }
 
   Future<void> _downloadWithFallback({
