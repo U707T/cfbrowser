@@ -16,6 +16,8 @@ import '../models/browser_tab.dart';
 import '../services/browser/browser_scope_service.dart';
 import '../services/browser/browser_tabs_service.dart';
 import '../services/browser/browser_predictive_back.dart';
+import '../services/browser/browser_file_chooser.dart';
+import '../services/browser/browser_runtime_permissions.dart';
 import '../services/browser/browser_search_engine.dart';
 import '../services/browser/browser_url.dart';
 import '../services/browser/browser_privacy.dart';
@@ -38,6 +40,8 @@ import '../services/startup/forum_bootstrap.dart';
 import '../services/webview_settings.dart';
 import '../services/windows_webview_environment_service.dart';
 import '../widgets/browser/browser_tabs_sheet.dart';
+import '../widgets/browser/browser_address_dialog.dart';
+import '../widgets/browser/quick_access_grid.dart';
 import '../widgets/browser/web_page_ai_sheet.dart';
 import '../widgets/common/app_link_confirm_dialog.dart';
 import '../providers/web_bookmark_provider.dart';
@@ -58,7 +62,8 @@ import 'network_settings_page/network_settings_page.dart';
 ///
 /// 一个 WebViewPage 对应一个标签页；标签的地址与 URL 级历史由
 /// [BrowserTabsService] 统一保存，切换标签时用保存的地址重建 WebView。
-/// 这样标签列表可以跨页面/跨重启存在，代价是切换标签会丢页面滚动位置。
+/// 这样标签列表可以跨页面/跨重启存在；代价是切标签会丢未提交表单、媒体
+/// 进度和单页应用内部状态，只尽量恢复 URL 与窗口级滚动位置。
 class WebViewPage extends ConsumerStatefulWidget {
   final String url;
   final String? title;
@@ -700,6 +705,9 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     );
   }
 
+  /// 本次页面会话内已经做过的权限决定（键含 origin + 资源类型）。
+  final Map<String, bool> _permissionDecisions = <String, bool>{};
+
   /// 已经提示过「网页权限被拒绝」的 origin，避免页面反复请求时刷屏。
   final Set<String> _deniedPermissionOrigins = <String>{};
 
@@ -725,41 +733,155 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     ToastService.showInfo(message);
   }
 
-  /// 网页请求摄像头/麦克风等受限资源（🟡5）。
+  String _permissionDecisionKey(
+    String origin,
+    Iterable<PermissionResourceType> resources,
+  ) {
+    final names = resources.map((resource) => resource.toString()).toList()
+      ..sort();
+    return '$origin|${names.join(',')}';
+  }
+
+  Future<bool?> _askWebPermission({
+    required String host,
+    required String resourceLabel,
+  }) {
+    return showAppDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('允许网页使用$resourceLabel？'),
+        content: Text(
+          '$host 请求使用$resourceLabel。\n\n'
+          '仅在你信任该网站时允许；授权仅在本次页面打开期间有效，不会提供给其他网站。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: Text(S.current.common_cancel),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('允许'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 网页请求摄像头/麦克风：先由用户确认站点，再申请 Android 系统权限。
   ///
-  /// 未接这个回调时插件默认 deny，页面只得到「设备不可用/无权限」，用户
-  /// 完全没有解释。当前版本先做「明确回绝 + 告诉用户原因」：完整授权链还
-  /// 需要 Android 运行时权限（CAMERA/RECORD_AUDIO）配合原生申请，Wave A
-  /// 不贸然放开（详见审计 🟡5 的取舍）。
+  /// 未接线时插件默认拒绝，用户只看到「设备不可用」。现在拒绝也会区分
+  /// 「用户不同意」和「系统没给权限」，每种资源的决定只在本次页面会话内缓存。
   Future<PermissionResponse?> _handlePermissionRequest(
     InAppWebViewController controller,
     PermissionRequest request,
   ) async {
     final origin = request.origin.toString();
     final host = _originHost(origin);
-    final resources = request.resources
+    final resources = request.resources;
+    final resourceLabel = resources
         .map(_permissionResourceLabel)
         .where((label) => label.isNotEmpty)
         .toSet()
         .join('、');
-    _notifyPermissionDenied(
-      key: 'media:$origin',
-      message:
-          '网页 $host 请求使用${resources.isEmpty ? '受限设备' : resources}：'
-          '当前版本不支持在网页内授权，已拒绝。',
+    final supported = resources.every(
+      (resource) =>
+          BrowserRuntimePermissions.wantsCamera([resource]) ||
+          BrowserRuntimePermissions.wantsMicrophone([resource]),
     );
+    if (!supported || resources.isEmpty) {
+      _notifyPermissionDenied(
+        key: 'media:$origin',
+        message:
+            '网页 $host 请求使用${resourceLabel.isEmpty ? '受限设备' : resourceLabel}：'
+            '当前版本暂不支持这类设备，已拒绝。',
+      );
+      return _denyPermission(request);
+    }
+
+    final key = _permissionDecisionKey(origin, resources);
+    var allowed = _permissionDecisions[key];
+    if (allowed == null) {
+      if (!mounted) return _denyPermission(request);
+      allowed = await _askWebPermission(
+        host: host,
+        resourceLabel: resourceLabel,
+      );
+      _permissionDecisions[key] = allowed == true;
+    }
+    if (allowed != true) return _denyPermission(request);
+
+    final systemGranted = await BrowserRuntimePermissions.request(
+      camera: BrowserRuntimePermissions.wantsCamera(resources),
+      microphone: BrowserRuntimePermissions.wantsMicrophone(resources),
+    );
+    if (!systemGranted) {
+      _permissionDecisions[key] = false;
+      if (mounted) {
+        ToastService.showError('系统未授予$resourceLabel权限，网页无法使用相关设备');
+      }
+      return _denyPermission(request);
+    }
+    return PermissionResponse(
+      resources: request.resources,
+      action: PermissionResponseAction.GRANT,
+    );
+  }
+
+  PermissionResponse _denyPermission(PermissionRequest request) {
     return PermissionResponse(
       resources: request.resources,
       action: PermissionResponseAction.DENY,
     );
   }
 
-  /// 定位权限：一律拒绝，并提示一次原因（🟡5）。
-  void _onGeolocationPermissionRequest(String origin) {
+  Future<ShowFileChooserResponse> _handleShowFileChooser(
+    ShowFileChooserRequest request,
+  ) async {
+    try {
+      return await BrowserFileChooser.pick(request);
+    } catch (e) {
+      debugPrint('[WebViewPage] 文件选择器失败: $e');
+      if (mounted) ToastService.showError('无法打开文件选择器，请重试');
+      return BrowserFileChooser.cancelled();
+    }
+  }
+
+  /// 定位权限：同样先问用户，再向系统申请；拒绝时保留清晰的原因提示。
+  Future<GeolocationPermissionShowPromptResponse>
+  _onGeolocationPermissionRequest(String origin) async {
     final host = _originHost(origin);
-    _notifyPermissionDenied(
-      key: 'geo:$origin',
-      message: '网页 $host 请求获取定位：当前版本不支持在网页内授权，已拒绝。',
+    final key = 'geo:$origin';
+    if (!_permissionDecisions.containsKey(key)) {
+      if (!mounted) return _geolocationDenied(origin);
+      final allowed = await _askWebPermission(host: host, resourceLabel: '定位');
+      _permissionDecisions[key] = allowed == true;
+    }
+    if (_permissionDecisions[key] != true) {
+      return _geolocationDenied(origin);
+    }
+    final systemGranted = await BrowserRuntimePermissions.request(
+      location: true,
+    );
+    if (!systemGranted) {
+      _permissionDecisions[key] = false;
+      if (mounted) {
+        ToastService.showError('系统未授予定位权限，网页无法获取当前位置');
+      }
+      return _geolocationDenied(origin);
+    }
+    return GeolocationPermissionShowPromptResponse(
+      origin: origin,
+      allow: true,
+      retain: true,
+    );
+  }
+
+  GeolocationPermissionShowPromptResponse _geolocationDenied(String origin) {
+    return GeolocationPermissionShowPromptResponse(
+      origin: origin,
+      allow: false,
+      retain: false,
     );
   }
 
@@ -828,6 +950,7 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     // 让 http(s)/about/data/blob 同步放行，拦截回调只留给应用链接确认。
     if (io.Platform.isAndroid) {
       settings.regexToAllowSyncUrlLoading = r'(?i)^(https?|about|data|blob):.*';
+      settings.useOnShowFileChooser = true;
     }
     if (widget.allowPopups) {
       // 只认用户手势触发的 window.open；不开
@@ -1148,16 +1271,6 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                     ),
                   ),
                   PopupMenuItem(
-                    value: 'library',
-                    child: Row(
-                      children: [
-                        const Icon(Symbols.collections_bookmark_rounded),
-                        const SizedBox(width: 8),
-                        const Text('历史记录'),
-                      ],
-                    ),
-                  ),
-                  PopupMenuItem(
                     value: 'copy_url',
                     child: Row(
                       children: [
@@ -1238,14 +1351,10 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                           // 网页权限请求（摄像头/麦克风）：以前没接线，插件默认
                           // 直接 deny，页面只看到「设备不可用」（🟡5）。
                           onPermissionRequest: _handlePermissionRequest,
-                          onGeolocationPermissionsShowPrompt: (_, origin) {
-                            _onGeolocationPermissionRequest(origin);
-                            return GeolocationPermissionShowPromptResponse(
-                              origin: origin,
-                              allow: false,
-                              retain: false,
-                            );
-                          },
+                          onGeolocationPermissionsShowPrompt: (_, origin) =>
+                              _onGeolocationPermissionRequest(origin),
+                          onShowFileChooser: (_, request) =>
+                              _handleShowFileChooser(request),
                           onWebViewCreated: (controller) async {
                             _controller = controller;
                             // 老 WKWebView 的 JS 运行时错误回传到 LogWriter。
@@ -1478,8 +1587,9 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
                           },
                           onUpdateVisitedHistory:
                               (controller, url, isReload) async {
-                                if (!mounted || _controller != controller)
+                                if (!mounted || _controller != controller) {
                                   return;
+                                }
                                 final revision = _navigationRevision;
                                 final urlString = url?.toString();
                                 if (_currentUrl.isEmpty &&
@@ -1683,8 +1793,11 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
   }
 
   Widget _buildNewTabPage(ThemeData theme) {
-    final scope = BrowserScopeService.instance.mitmHosts;
     final bookmarks = ref.watch(webBookmarkProvider).take(6).toList();
+    // 不记历史/无痕标签的新标签页不能展示普通浏览历史。
+    final history = _isPrivate
+        ? null
+        : ref.watch(webHistoryProvider).take(6).toList();
 
     return Container(
       color: theme.colorScheme.surface,
@@ -1714,8 +1827,10 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
               color: theme.colorScheme.onSurfaceVariant,
             ),
           ),
+          const SizedBox(height: 24),
+          QuickAccessGrid(onOpen: _navigateToUrl),
           if (bookmarks.isNotEmpty) ...[
-            const SizedBox(height: 32),
+            const SizedBox(height: 24),
             Text('书签', style: theme.textTheme.titleSmall),
             const SizedBox(height: 8),
             Wrap(
@@ -1737,22 +1852,26 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
               ],
             ),
           ],
-          if (scope.isNotEmpty) ...[
+          if (history != null && history.isNotEmpty) ...[
             const SizedBox(height: 24),
-            Text('加速范围', style: theme.textTheme.titleSmall),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              children: [
-                for (final host in scope)
-                  ActionChip(
-                    avatar: const Icon(Symbols.bolt_rounded, size: 16),
-                    label: Text(host),
-                    onPressed: () => _navigateToUrl('https://$host'),
-                  ),
-              ],
-            ),
+            Text('最近访问', style: theme.textTheme.titleSmall),
+            for (final item in history)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                leading: const Icon(Symbols.public_rounded),
+                title: Text(
+                  item.title.isEmpty ? item.url : item.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  item.url,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                onTap: () => _navigateToUrl(item.url),
+              ),
           ],
         ],
       ),
@@ -2161,13 +2280,6 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
     Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => const BookmarkListPage()),
-    );
-  }
-
-  void _openLibrary() {
-    Navigator.push(
-      context,
-      MaterialPageRoute(builder: (_) => const MyBrowserPage()),
     );
   }
 
@@ -2589,9 +2701,6 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
       case 'bookmarks':
         _openBookmarks();
         break;
-      case 'library':
-        _openLibrary();
-        break;
       case 'history':
         Navigator.push(
           context,
@@ -2760,52 +2869,17 @@ class _WebViewPageState extends ConsumerState<WebViewPage>
       setState(() => _webViewSnapshot = snapshot);
     }
 
-    final textController = TextEditingController(text: _currentUrl);
-    textController.selection = TextSelection(
-      baseOffset: 0,
-      extentOffset: _currentUrl.length,
-    );
-    final focusNode = FocusNode();
+    final history = ref.read(webHistoryProvider);
     try {
-      await showAppDialog(
+      await showAppDialog<void>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(S.current.webview_inputUrl),
-          content: TextField(
-            controller: textController,
-            focusNode: focusNode,
-            autofocus: true,
-            keyboardType: TextInputType.url,
-            decoration: InputDecoration(
-              hintText: '输入网址或搜索词',
-              suffixIcon: IconButton(
-                icon: const Icon(Symbols.clear_rounded, size: 18),
-                onPressed: () => textController.clear(),
-              ),
-            ),
-            onSubmitted: (value) {
-              Navigator.pop(ctx);
-              _navigateToUrl(value);
-            },
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(S.current.common_cancel),
-            ),
-            FilledButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                _navigateToUrl(textController.text);
-              },
-              child: Text(S.current.webview_go),
-            ),
-          ],
+        builder: (_) => BrowserAddressDialog(
+          initialUrl: _currentUrl,
+          history: history,
+          onSubmit: (value) => unawaited(_navigateToUrl(value)),
         ),
       );
     } finally {
-      focusNode.dispose();
-      textController.dispose();
       if (mounted && _webViewSnapshot != null) {
         setState(() => _webViewSnapshot = null);
       }

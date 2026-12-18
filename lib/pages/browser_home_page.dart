@@ -28,7 +28,7 @@ import 'network_settings_page/network_settings_page.dart';
 import 'bookmark_list_page.dart';
 import 'browser_data_page.dart';
 import 'download_list_page.dart';
-import 'my_browser_page.dart';
+import 'my_browser_page.dart' show WebHistoryPage;
 import 'settings_page.dart';
 import 'webview_page.dart';
 
@@ -202,13 +202,6 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
     await showBrowserTabsSheet(context, onSelect: _openTab);
   }
 
-  void _openLibrary() {
-    Navigator.push(
-      context,
-      MaterialPageRoute(builder: (_) => const MyBrowserPage()),
-    );
-  }
-
   void _openBookmarks() {
     Navigator.push(
       context,
@@ -288,8 +281,11 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
           MaterialPageRoute(builder: (_) => const LoginPage()),
         );
         break;
-      case 'library':
-        _openLibrary();
+      case 'history':
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const WebHistoryPage()),
+        );
         break;
       case 'bookmarks':
         _openBookmarks();
@@ -385,12 +381,12 @@ class _BrowserHomePageState extends ConsumerState<BrowserHomePage> {
                   ),
                 ),
                 const PopupMenuItem(
-                  value: 'library',
+                  value: 'history',
                   child: Row(
                     children: [
-                      Icon(Symbols.collections_bookmark_rounded),
+                      Icon(Symbols.history_rounded),
                       SizedBox(width: 10),
-                      Text('书签与历史'),
+                      Text('浏览历史'),
                     ],
                   ),
                 ),

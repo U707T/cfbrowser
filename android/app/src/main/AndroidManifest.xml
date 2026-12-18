@@ -6,6 +6,9 @@
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <!-- 语音消息录制 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <!-- 网页内定位（仅在用户确认后向系统申请） -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
     <!-- APK 安装权限 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <!-- 查询所有已安装应用（内置浏览器解析应用链接需要获取目标应用图标和名称） -->

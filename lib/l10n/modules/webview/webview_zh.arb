@@ -40,6 +40,7 @@
   "myBrowser_historyCleared": "浏览历史已清空",
   "myBrowser_historyDesc": "查看浏览过的网页",
   "myBrowser_historyEmpty": "还没有浏览记录",
+  "myBrowser_historySearchEmpty": "没有匹配的浏览记录",
   "myBrowser_inputTitle": "标题（选填）",
   "myBrowser_inputUrl": "输入网址",
   "myBrowser_open": "打开",

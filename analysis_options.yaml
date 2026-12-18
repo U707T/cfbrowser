@@ -7,4 +7,7 @@ analyzer:
     - windows/**
     - macos/**
     - linux/**
+    # DevTools Cookie 扩展是独立 Flutter Web 包，不参与主应用依赖解析；
+    # 与 CI 的 lib/test 分析范围保持一致，避免根目录全量分析误报。
+    - devtools_extension/**
 include: package:flutter_lints/flutter.yaml

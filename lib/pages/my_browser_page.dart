@@ -269,7 +269,7 @@ class _WebHistoryPageState extends ConsumerState<WebHistoryPage> {
             ),
           ),
           Expanded(
-            child: history.isEmpty
+            child: allHistory.isEmpty
                 ? mojianEmptyState(
                         context,
                         Symbols.history_rounded,
@@ -295,6 +295,15 @@ class _WebHistoryPageState extends ConsumerState<WebHistoryPage> {
                           ],
                         ),
                       )
+                : history.isEmpty
+                ? Center(
+                    child: Text(
+                      context.l10n.myBrowser_historySearchEmpty,
+                      style: theme.textTheme.bodyLarge?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  )
                 : SwipeActionScope(
                     child: ListView.builder(
                       padding: const EdgeInsets.all(16),

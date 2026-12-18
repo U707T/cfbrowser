@@ -306,7 +306,8 @@ class BrowserTabsService {
 
   /// 切换标签的固定状态。
   ///
-  /// 固定后标签始终排在列表最前，且「全部关闭」不会关掉它。
+  /// 固定后标签始终排在列表最前，「关闭其它」时保留；「全部关闭」仍会
+  /// 关闭包括固定标签在内的所有标签（按钮语义是字面上的全部关闭）。
   void setPinned(String id, bool pinned) {
     final index = _indexOf(id);
     if (index < 0) return;

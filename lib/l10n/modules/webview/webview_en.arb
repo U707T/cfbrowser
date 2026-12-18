@@ -40,6 +40,7 @@
   "myBrowser_historyCleared": "Browsing history cleared",
   "myBrowser_historyDesc": "View browsed pages",
   "myBrowser_historyEmpty": "No browsing history yet",
+  "myBrowser_historySearchEmpty": "No matching browsing history",
   "myBrowser_inputTitle": "Title (optional)",
   "myBrowser_inputUrl": "Enter URL",
   "myBrowser_open": "Open",

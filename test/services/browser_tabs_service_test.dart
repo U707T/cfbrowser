@@ -328,6 +328,19 @@ void main() {
     expect(service.reopenLastClosed(), isNull);
   });
 
+  test('全部关闭包含固定标签；固定只保证关闭其它时保留', () {
+    final pinned = service.create(url: 'https://example.com/pinned');
+    final normal = service.create(url: 'https://example.com/normal');
+    service.setPinned(pinned.id, true);
+
+    service.closeOthers(normal.id);
+    expect(service.tabs.value.map((tab) => tab.id), contains(pinned.id));
+
+    service.closeAll();
+    expect(service.tabs.value, isEmpty);
+    expect(service.activeTabId.value, isNull);
+  });
+
   test('滚动位置写回标签并持久化，重启后读回', () async {
     final tab = service.create(url: 'https://example.com/a');
     service.updateScroll(tab.id, 640);
