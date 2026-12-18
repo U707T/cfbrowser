@@ -1,7 +1,7 @@
 name: cfbrowser
 description: "cfbrowser：Cloudflare 边缘直连浏览器（基于 fluxdo 移植）"
 publish_to: 'none'
-version: 1.6.3+2026121210
+version: 1.6.4+2026121816
 
 environment:
   sdk: ^3.13.0
