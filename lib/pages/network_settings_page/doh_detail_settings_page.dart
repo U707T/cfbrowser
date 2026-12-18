@@ -14,6 +14,8 @@ import '../../services/network/doh/network_settings_service.dart';
 import '../../services/network/doh_proxy/doh_proxy_ffi.dart';
 import '../../services/toast_service.dart';
 import '../../widgets/common/app_bottom_sheet.dart';
+import 'widgets/doh_server_dialog.dart';
+
 import 'package:common_ui/common_ui.dart';
 import 'package:m3e_ui/m3e_ui.dart';
 
@@ -26,11 +28,17 @@ class DohDetailSettingsPage extends StatefulWidget {
 }
 
 class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
+  static const _latencyTestTimeout = Duration(seconds: 15);
+
   final NetworkSettingsService _service = NetworkSettingsService.instance;
-  final Map<String, int?> _latencies = {};
+  final Map<String, int> _latencies = {};
+  final Set<String> _failedServers = {};
   final Set<String> _testingServers = {};
   bool _testingAll = false;
-  bool _dnsCacheBusy = false;
+  bool _clearingDnsCache = false;
+  bool _refreshingDnsCache = false;
+
+  bool get _dnsCacheBusy => _clearingDnsCache || _refreshingDnsCache;
 
   @override
   void initState() {
@@ -46,15 +54,60 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
       animation: Listenable.merge([
         _service.notifier,
         _service.dnsCacheStatsNotifier,
+        _service.isApplying,
       ]),
       builder: (context, _) {
         final settings = _service.current;
+        final applying = _service.isApplying.value || _service.pendingStart;
+        final startFailed =
+            !applying && settings.dohEnabled && _service.lastStartFailed;
 
         return Scaffold(
           appBar: AppBar(title: Text(context.l10n.dohDetail_title)),
           body: ListView(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             children: [
+              if (applying) ...[
+                _buildNotice(
+                  theme,
+                  leading: SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: theme.colorScheme.primary,
+                    ),
+                  ),
+                  text: context.l10n.dohDetail_applying,
+                ),
+                const SizedBox(height: 12),
+              ] else if (startFailed) ...[
+                _buildNotice(
+                  theme,
+                  leading: Icon(
+                    Symbols.warning_amber_rounded,
+                    size: 18,
+                    color: theme.colorScheme.error,
+                  ),
+                  text: context.l10n.dohSettings_proxyStartFailed,
+                  trailing: TextButton(
+                    onPressed: _restartFromDetail,
+                    child: Text(context.l10n.common_retry),
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ] else if (!settings.dohEnabled) ...[
+                _buildNotice(
+                  theme,
+                  leading: Icon(
+                    Symbols.info_rounded,
+                    size: 16,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                  text: context.l10n.dohDetail_disabledConfigHint,
+                ),
+                const SizedBox(height: 12),
+              ],
               // IPv6 开关
               SegmentedCardGroup(
                 children: [
@@ -105,8 +158,7 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
                     leading: const Icon(Symbols.dns_rounded),
                     title: Text(context.l10n.dohDetail_serverIp),
                     subtitle: Text(
-                      settings.serverIp != null &&
-                              settings.serverIp!.isNotEmpty
+                      settings.serverIp != null && settings.serverIp!.isNotEmpty
                           ? settings.serverIp!
                           : context.l10n.common_notSet,
                       style: theme.textTheme.bodySmall?.copyWith(
@@ -147,12 +199,53 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
                 context.l10n.dohDetail_dnsCacheSection,
               ),
               const SizedBox(height: 12),
-              _buildDnsCacheCard(theme),
+              _buildDnsCacheCard(theme, canForceRefresh: settings.dohEnabled),
               const SizedBox(height: 32),
             ],
           ),
         );
       },
+    );
+  }
+
+  Widget _buildNotice(
+    ThemeData theme, {
+    required Widget leading,
+    required String text,
+    Widget? trailing,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          leading,
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              text,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          if (trailing != null) ...[const SizedBox(width: 4), trailing],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _restartFromDetail() async {
+    final ok = await _service.restartProxy();
+    if (!mounted) return;
+    ToastService.show(
+      ok
+          ? context.l10n.dohSettings_proxyRunning
+          : context.l10n.dohSettings_proxyStartFailed,
+      type: ok ? ToastType.success : ToastType.error,
     );
   }
 
@@ -165,6 +258,7 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
 
   Widget _buildServerList(ThemeData theme, NetworkSettings settings) {
     final servers = _service.servers;
+    final anyTesting = _testingServers.isNotEmpty;
 
     return RadioGroup<String>(
       groupValue: settings.selectedServerUrl,
@@ -180,14 +274,12 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
               children: [
                 const Spacer(),
                 TextButton.icon(
-                  onPressed: _testingAll ? null : _testAllServers,
+                  onPressed: _testingAll || anyTesting ? null : _testAllServers,
                   icon: _testingAll
                       ? const SizedBox(
                           width: 14,
                           height: 14,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                          ),
+                          child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : const Icon(Symbols.speed_rounded, size: 16),
                   label: Text(
@@ -196,9 +288,7 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
                         : context.l10n.dohDetail_testAllSpeed,
                   ),
                   style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
                     visualDensity: VisualDensity.compact,
                   ),
                 ),
@@ -207,13 +297,23 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
                   icon: const Icon(Symbols.add_rounded, size: 16),
                   label: Text(context.l10n.common_add),
                   style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
                     visualDensity: VisualDensity.compact,
                   ),
                 ),
               ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                context.l10n.dohDetail_serverTestHint,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
             ),
           ),
           for (final server in servers)
@@ -236,6 +336,7 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
     final selected = server.url == settings.selectedServerUrl;
     final isTesting = _testingServers.contains(server.url);
     final latency = _latencies[server.url];
+    final failed = _failedServers.contains(server.url);
     final isAccel = server.url == _service.accelServerUrl;
     final accelAuth = AccelDohAuthService.instance;
     // 登录佬友还没有专属令牌时，可以手动走一次 Connect 授权
@@ -281,40 +382,7 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (isTesting)
-            const SizedBox(
-              width: 48,
-              child: Center(
-                child: SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              ),
-            )
-          else if (latency != null)
-            SizedBox(
-              width: 48,
-              child: Text(
-                '${latency}ms',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: _getLatencyColor(latency),
-                  fontWeight: FontWeight.w500,
-                  fontSize: 13,
-                ),
-              ),
-            )
-          else
-            SizedBox(
-              width: 48,
-              child: IconButton(
-                icon: const Icon(Symbols.speed_rounded, size: 20),
-                tooltip: S.current.dohDetail_testSpeed,
-                onPressed: () => _testServer(server),
-                visualDensity: VisualDensity.compact,
-              ),
-            ),
+          _buildLatencyAction(theme, server, isTesting, latency, failed),
           SwipeDismissiblePopupMenuButton<String>(
             icon: Icon(
               Symbols.more_vert_rounded,
@@ -392,6 +460,60 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
     );
   }
 
+  Widget _buildLatencyAction(
+    ThemeData theme,
+    DohServer server,
+    bool isTesting,
+    int? latency,
+    bool failed,
+  ) {
+    if (isTesting) {
+      return const SizedBox(
+        width: 64,
+        child: Center(
+          child: SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+      );
+    }
+
+    if (latency == null && !failed) {
+      return SizedBox(
+        width: 64,
+        child: IconButton(
+          icon: const Icon(Symbols.speed_rounded, size: 20),
+          tooltip: S.current.dohDetail_testSpeed,
+          onPressed: () => _testServer(server),
+          visualDensity: VisualDensity.compact,
+        ),
+      );
+    }
+
+    final l10n = context.l10n;
+    final color = failed ? theme.colorScheme.error : _getLatencyColor(latency!);
+    return Tooltip(
+      message: l10n.dohDetail_retest,
+      child: TextButton(
+        onPressed: () => _testServer(server),
+        style: TextButton.styleFrom(
+          foregroundColor: color,
+          minimumSize: const Size(64, 36),
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          visualDensity: VisualDensity.compact,
+          textStyle: theme.textTheme.labelMedium?.copyWith(
+            color: color,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+        child: Text(failed ? l10n.dohDetail_testFailed : '${latency}ms'),
+      ),
+    );
+  }
+
   /// 授权过程中列表里会显示「等待 Connect 授权」，结束后按结果提示
   Future<void> _authorizeAccel() async {
     final status = await AccelDohAuthService.instance.authorizeNow();
@@ -417,47 +539,77 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
     return Colors.red;
   }
 
-  Future<void> _testServer(DohServer server) async {
-    if (_testingServers.contains(server.url)) return;
+  Future<bool> _testServer(DohServer server) async {
+    final url = server.url;
+    if (_testingServers.contains(url)) return false;
 
-    setState(() => _testingServers.add(server.url));
+    setState(() {
+      _testingServers.add(url);
+      _failedServers.remove(url);
+    });
 
-    // 加速按当前档位测（专属加速带令牌，否则测公共加速）
-    final target = _service.latencyTestTarget(server);
-    final resolver = DohResolver(
-      serverUrl: target.url,
-      bootstrapIps: target.bootstrapIps,
-      authToken: target.authToken,
-      enableFallback: false,
-    );
+    DohResolver? resolver;
     try {
-      final ms = await resolver.testLatency(_service.testHost);
+      // 加速按当前档位测（专属加速带令牌，否则测公共加速）
+      final target = _service.latencyTestTarget(server);
+      resolver = DohResolver(
+        serverUrl: target.url,
+        bootstrapIps: target.bootstrapIps,
+        authToken: target.authToken,
+        enableFallback: false,
+      );
+      final ms = await resolver
+          .testLatency(_service.testHost)
+          .timeout(_latencyTestTimeout);
       if (mounted) {
         setState(() {
-          _latencies[server.url] = ms;
-          _testingServers.remove(server.url);
+          if (ms == null) {
+            _latencies.remove(url);
+            _failedServers.add(url);
+          } else {
+            _latencies[url] = ms;
+            _failedServers.remove(url);
+          }
         });
       }
+      return ms != null;
+    } catch (e) {
+      // 测速失败不能把转圈留在界面上，也不能把异常抛成未处理异步错误。
+      debugPrint('[DOH] DoH 服务器测速失败 $url: $e');
+      if (mounted) {
+        setState(() {
+          _latencies.remove(url);
+          _failedServers.add(url);
+        });
+      }
+      return false;
     } finally {
-      resolver.dispose();
+      resolver?.dispose();
+      if (mounted) {
+        setState(() => _testingServers.remove(url));
+      } else {
+        _testingServers.remove(url);
+      }
     }
   }
 
   Future<void> _testAllServers() async {
-    if (_testingAll) return;
-    setState(() => _testingAll = true);
+    if (_testingAll || _testingServers.isNotEmpty) return;
+    final servers = [..._service.servers];
+    if (servers.isEmpty) return;
+    setState(() {
+      _testingAll = true;
+      _latencies.clear();
+      _failedServers.clear();
+    });
 
-    final servers = _service.servers;
-    final futures = <Future<void>>[];
-
-    for (final server in servers) {
-      futures.add(_testServer(server));
-    }
-
-    await Future.wait(futures);
-
+    final results = await Future.wait(servers.map(_testServer));
     if (mounted) {
       setState(() => _testingAll = false);
+      final ok = results.where((result) => result).length;
+      ToastService.showInfo(
+        context.l10n.dohDetail_testAllSummary(ok, results.length - ok),
+      );
     }
   }
 
@@ -488,7 +640,7 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
     );
   }
 
-  Widget _buildDnsCacheCard(ThemeData theme) {
+  Widget _buildDnsCacheCard(ThemeData theme, {required bool canForceRefresh}) {
     final cacheCount = _service.dnsCacheEntryCount;
     return SegmentedCardGroup(
       children: [
@@ -513,8 +665,10 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
             children: [
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: _dnsCacheBusy ? null : _clearDnsCache,
-                  icon: _dnsCacheBusy
+                  onPressed: _dnsCacheBusy || cacheCount == 0
+                      ? null
+                      : _clearDnsCache,
+                  icon: _clearingDnsCache
                       ? const SizedBox(
                           width: 16,
                           height: 16,
@@ -522,7 +676,7 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
                         )
                       : const Icon(Symbols.delete_rounded),
                   label: Text(
-                    _dnsCacheBusy
+                    _clearingDnsCache
                         ? S.current.dohDetail_processing
                         : S.current.dohDetail_clearCache,
                   ),
@@ -531,8 +685,10 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
               const SizedBox(width: 12),
               Expanded(
                 child: FilledButton.tonalIcon(
-                  onPressed: _dnsCacheBusy ? null : _forceRefreshDnsCache,
-                  icon: _dnsCacheBusy
+                  onPressed: _dnsCacheBusy || !canForceRefresh
+                      ? null
+                      : _forceRefreshDnsCache,
+                  icon: _refreshingDnsCache
                       ? const SizedBox(
                           width: 16,
                           height: 16,
@@ -540,7 +696,7 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
                         )
                       : const Icon(Symbols.refresh_rounded),
                   label: Text(
-                    _dnsCacheBusy
+                    _refreshingDnsCache
                         ? S.current.dohDetail_processing
                         : S.current.dohDetail_forceRefresh,
                   ),
@@ -572,7 +728,7 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
     List<DohServer> servers,
     String? currentEch,
   ) async {
-    final result = await showAppDialog<String?>(
+    final result = await showAppDialog<_EchServerChoice>(
       context: context,
       builder: (context) {
         return SimpleDialog(
@@ -580,7 +736,8 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
           children: [
             RadioGroup<String?>(
               groupValue: currentEch,
-              onChanged: (value) => Navigator.pop(context, value ?? '__null__'),
+              onChanged: (value) =>
+                  Navigator.pop(context, _EchServerChoice(value)),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -612,17 +769,13 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
     );
 
     if (result != null) {
-      if (result == '__null__') {
-        await _service.setEchServer(null);
-      } else {
-        await _service.setEchServer(result);
-      }
+      await _service.setEchServer(result.url);
     }
   }
 
   Future<void> _clearDnsCache() async {
     if (_dnsCacheBusy) return;
-    setState(() => _dnsCacheBusy = true);
+    setState(() => _clearingDnsCache = true);
     try {
       await _service.clearDnsCache();
       if (mounted) {
@@ -634,14 +787,14 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
       }
     } finally {
       if (mounted) {
-        setState(() => _dnsCacheBusy = false);
+        setState(() => _clearingDnsCache = false);
       }
     }
   }
 
   Future<void> _forceRefreshDnsCache() async {
     if (_dnsCacheBusy) return;
-    setState(() => _dnsCacheBusy = true);
+    setState(() => _refreshingDnsCache = true);
     try {
       final count = await _service.forceRefreshDnsCache();
       if (mounted) {
@@ -657,235 +810,67 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
       }
     } finally {
       if (mounted) {
-        setState(() => _dnsCacheBusy = false);
+        setState(() => _refreshingDnsCache = false);
       }
     }
   }
 
   Future<void> _showAddServerDialog() async {
-    final nameController = TextEditingController();
-    final urlController = TextEditingController();
-    final bootstrapIpsController = TextEditingController();
-
-    final result = await showAppDialog<DohServer>(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: Text(context.l10n.dohDetail_addServer),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameController,
-                decoration: InputDecoration(
-                  labelText: context.l10n.common_name,
-                  hintText: context.l10n.dohDetail_exampleDns,
-                ),
-                textInputAction: TextInputAction.next,
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: urlController,
-                decoration: InputDecoration(
-                  labelText: context.l10n.dohDetail_dohAddress,
-                  hintText: 'https://dns.example.com/dns-query',
-                ),
-                keyboardType: TextInputType.url,
-                textInputAction: TextInputAction.next,
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: bootstrapIpsController,
-                decoration: InputDecoration(
-                  labelText: context.l10n.dohDetail_bootstrapIpOptional,
-                  hintText: context.l10n.dohDetail_bootstrapIpHint,
-                  helperText: context.l10n.dohDetail_bootstrapIpHelper,
-                  helperMaxLines: 2,
-                ),
-                keyboardType: TextInputType.text,
-                textInputAction: TextInputAction.done,
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(context.l10n.common_cancel),
-            ),
-            FilledButton(
-              onPressed: () {
-                final name = nameController.text.trim();
-                final url = urlController.text.trim();
-                if (name.isEmpty || url.isEmpty) {
-                  ToastService.showInfo(S.current.common_fillComplete);
-                  return;
-                }
-                if (!url.startsWith('https://')) {
-                  ToastService.showError(S.current.dohDetail_urlMustHttps);
-                  return;
-                }
-                final bootstrapIps = _parseBootstrapIps(
-                  bootstrapIpsController.text,
-                );
-                Navigator.pop(
-                  context,
-                  DohServer(
-                    name: name,
-                    url: url,
-                    isCustom: true,
-                    bootstrapIps: bootstrapIps,
-                  ),
-                );
-              },
-              child: Text(context.l10n.common_add),
-            ),
-          ],
-        );
-      },
+    final result = await showDohServerDialog(
+      context,
+      existingUrls: _service.servers.map((server) => server.url).toList(),
     );
-
-    if (result != null) {
-      await _service.addCustomServer(result);
-    }
+    if (result == null) return;
+    final saved = await _service.addCustomServer(result);
+    if (!mounted) return;
+    ToastService.show(
+      saved
+          ? S.current.dohDetail_serverAdded
+          : S.current.dohDetail_saveServerFailed,
+      type: saved ? ToastType.success : ToastType.error,
+    );
   }
 
   Future<void> _showEditServerDialog(DohServer server) async {
-    final nameController = TextEditingController(text: server.name);
-    final urlController = TextEditingController(text: server.url);
-    final bootstrapIpsController = TextEditingController(
-      text: server.bootstrapIps.join(', '),
+    final result = await showDohServerDialog(
+      context,
+      editing: server,
+      existingUrls: _service.servers.map((item) => item.url).toList(),
     );
-
-    final result = await showAppDialog<DohServer>(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: Text(context.l10n.dohDetail_editServer),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameController,
-                decoration: InputDecoration(
-                  labelText: context.l10n.common_name,
-                  hintText: context.l10n.dohDetail_exampleDns,
-                ),
-                textInputAction: TextInputAction.next,
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: urlController,
-                decoration: InputDecoration(
-                  labelText: context.l10n.dohDetail_dohAddress,
-                  hintText: 'https://dns.example.com/dns-query',
-                ),
-                keyboardType: TextInputType.url,
-                textInputAction: TextInputAction.next,
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: bootstrapIpsController,
-                decoration: InputDecoration(
-                  labelText: context.l10n.dohDetail_bootstrapIpOptional,
-                  hintText: context.l10n.dohDetail_bootstrapIpHint,
-                  helperText: context.l10n.dohDetail_bootstrapIpHelper,
-                  helperMaxLines: 2,
-                ),
-                keyboardType: TextInputType.text,
-                textInputAction: TextInputAction.done,
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(context.l10n.common_cancel),
-            ),
-            FilledButton(
-              onPressed: () {
-                final name = nameController.text.trim();
-                final url = urlController.text.trim();
-                if (name.isEmpty || url.isEmpty) {
-                  ToastService.showInfo(S.current.common_fillComplete);
-                  return;
-                }
-                if (!url.startsWith('https://')) {
-                  ToastService.showError(S.current.dohDetail_urlMustHttps);
-                  return;
-                }
-                final bootstrapIps = _parseBootstrapIps(
-                  bootstrapIpsController.text,
-                );
-                Navigator.pop(
-                  context,
-                  DohServer(
-                    name: name,
-                    url: url,
-                    isCustom: true,
-                    bootstrapIps: bootstrapIps,
-                  ),
-                );
-              },
-              child: Text(context.l10n.common_save),
-            ),
-          ],
-        );
-      },
+    if (result == null) return;
+    final saved = await _service.updateCustomServer(server, result);
+    if (!mounted) return;
+    if (saved) _forgetLatency([server.url, result.url]);
+    ToastService.show(
+      saved
+          ? S.current.dohDetail_serverUpdated
+          : S.current.dohDetail_saveServerFailed,
+      type: saved ? ToastType.success : ToastType.error,
     );
-
-    if (result != null) {
-      await _service.updateCustomServer(server, result);
-    }
   }
 
   Future<void> _showServerIpDialog() async {
-    final settings = _service.current;
-    final controller = TextEditingController(text: settings.serverIp ?? '');
-
-    final result = await showAppDialog<String?>(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: Text(context.l10n.dohDetail_serverIp),
-          content: TextField(
-            controller: controller,
-            decoration: InputDecoration(
-              hintText: context.l10n.dohDetail_serverIpHint,
-              labelText: context.l10n.dohDetail_ipAddress,
-            ),
-            keyboardType: TextInputType.text,
-            autofocus: true,
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: Text(context.l10n.common_cancel),
-            ),
-            if (settings.serverIp != null && settings.serverIp!.isNotEmpty)
-              TextButton(
-                onPressed: () => Navigator.pop(context, ''),
-                child: Text(context.l10n.common_clear),
-              ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, controller.text),
-              child: Text(context.l10n.common_confirm),
-            ),
-          ],
-        );
-      },
+    final result = await showDohServerIpDialog(
+      context,
+      currentIp: _service.current.serverIp,
     );
-
-    if (result != null) {
-      await _service.setServerIp(result.isEmpty ? null : result);
-    }
+    if (result == null) return;
+    await _service.setServerIp(result.isEmpty ? null : result);
   }
 
   Future<void> _confirmDeleteServer(DohServer server) async {
+    final inUse =
+        server.url == _service.current.selectedServerUrl ||
+        server.url == _service.current.echServerUrl;
     final confirm = await showAppDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(context.l10n.dohDetail_deleteServer),
-        content: Text(context.l10n.dohDetail_deleteServerConfirm(server.name)),
+        content: Text(
+          inUse
+              ? context.l10n.dohDetail_deleteServerInUseConfirm(server.name)
+              : context.l10n.dohDetail_deleteServerConfirm(server.name),
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -902,18 +887,33 @@ class _DohDetailSettingsPageState extends State<DohDetailSettingsPage> {
       ),
     );
 
-    if (confirm == true) {
-      await _service.removeCustomServer(server);
-    }
+    if (confirm != true) return;
+    final removed = await _service.removeCustomServer(server);
+    if (!mounted) return;
+    if (removed) _forgetLatency([server.url]);
+    ToastService.show(
+      removed
+          ? S.current.dohDetail_serverDeleted
+          : S.current.dohDetail_saveServerFailed,
+      type: removed ? ToastType.success : ToastType.error,
+    );
   }
 
-  List<String> _parseBootstrapIps(String text) {
-    return text
-        .split(RegExp(r'[,\s]+'))
-        .map((s) => s.trim())
-        .where((s) => s.isNotEmpty)
-        .toList();
+  void _forgetLatency(Iterable<String> urls) {
+    setState(() {
+      for (final url in urls) {
+        _latencies.remove(url);
+        _failedServers.remove(url);
+      }
+    });
   }
+}
+
+class _EchServerChoice {
+  const _EchServerChoice(this.url);
+
+  /// null 表示「与 DNS 相同」。
+  final String? url;
 }
 
 class _DnsCacheRecordGroup {
@@ -979,9 +979,7 @@ String _formatDnsRecordTtl(Duration ttl) {
   }
   if (ttl.inMinutes > 0) {
     final seconds = ttl.inSeconds.remainder(60);
-    return seconds == 0
-        ? '${ttl.inMinutes}m'
-        : '${ttl.inMinutes}m ${seconds}s';
+    return seconds == 0 ? '${ttl.inMinutes}m' : '${ttl.inMinutes}m ${seconds}s';
   }
   return '${ttl.inSeconds}s';
 }
@@ -997,19 +995,27 @@ class _DnsRecordsSheet extends StatefulWidget {
 
 class _DnsRecordsSheetState extends State<_DnsRecordsSheet> {
   final TextEditingController _searchController = TextEditingController();
-  late final Future<List<DohDnsCacheRecord>> _recordsFuture;
+  late Future<List<DohDnsCacheRecord>> _recordsFuture;
   String _query = '';
 
   @override
   void initState() {
     super.initState();
-    _recordsFuture = NetworkSettingsService.instance.dnsCacheRecords();
+    _recordsFuture = _loadRecords();
     _searchController.addListener(() {
       final next = _searchController.text.trim().toLowerCase();
       if (next != _query) {
         setState(() => _query = next);
       }
     });
+  }
+
+  Future<List<DohDnsCacheRecord>> _loadRecords() {
+    return NetworkSettingsService.instance.dnsCacheRecords();
+  }
+
+  void _reload() {
+    setState(() => _recordsFuture = _loadRecords());
   }
 
   @override
@@ -1030,9 +1036,12 @@ class _DnsRecordsSheetState extends State<_DnsRecordsSheet> {
           return const Center(child: LoadingSpinner());
         }
         if (snapshot.hasError) {
-          return Padding(
-            padding: const EdgeInsets.all(24),
-            child: SelectableText(snapshot.error.toString()),
+          return _buildMessage(
+            theme,
+            l10n,
+            icon: Symbols.error_outline_rounded,
+            title: l10n.dohDetail_loadDnsRecordsFailed,
+            detail: snapshot.error.toString(),
           );
         }
 
@@ -1040,29 +1049,28 @@ class _DnsRecordsSheetState extends State<_DnsRecordsSheet> {
         final groups = _groupDnsRecords(records);
         final visibleGroups = _query.isEmpty
             ? groups
-            : groups.where((g) => g.host.toLowerCase().contains(_query)).toList();
+            : groups
+                  .where((g) => g.host.toLowerCase().contains(_query))
+                  .toList();
 
         if (records.isEmpty) {
-          return Padding(
-            padding: const EdgeInsets.all(24),
-            child: Center(
-              child: Text(
-                l10n.dohDetail_noDnsRecords,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
+          return _buildMessage(
+            theme,
+            l10n,
+            icon: Symbols.dns_rounded,
+            title: l10n.dohDetail_noDnsRecords,
           );
         }
 
         return CustomScrollView(
           controller: widget.scrollController,
           slivers: [
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: _DnsRecordsHeaderDelegate(
-                child: _buildHeader(theme, l10n, groups.length),
+            SliverToBoxAdapter(
+              child: _buildHeader(
+                theme,
+                l10n,
+                totalCount: groups.length,
+                shownCount: visibleGroups.length,
               ),
             ),
             if (visibleGroups.isEmpty)
@@ -1094,7 +1102,56 @@ class _DnsRecordsSheetState extends State<_DnsRecordsSheet> {
     );
   }
 
-  Widget _buildHeader(ThemeData theme, AppLocalizations l10n, int totalCount) {
+  Widget _buildMessage(
+    ThemeData theme,
+    AppLocalizations l10n, {
+    required IconData icon,
+    required String title,
+    String? detail,
+  }) {
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 36, color: theme.colorScheme.onSurfaceVariant),
+            const SizedBox(height: 12),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyLarge?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            if (detail != null && detail.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              SelectableText(
+                detail,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: _reload,
+              icon: const Icon(Symbols.refresh_rounded, size: 18),
+              label: Text(l10n.common_retry),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeader(
+    ThemeData theme,
+    AppLocalizations l10n, {
+    required int totalCount,
+    required int shownCount,
+  }) {
     return Container(
       color: theme.colorScheme.surface,
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
@@ -1137,7 +1194,9 @@ class _DnsRecordsSheetState extends State<_DnsRecordsSheet> {
           ),
           const SizedBox(height: 6),
           Text(
-            l10n.dohDetail_hostsCount(totalCount),
+            _query.isEmpty
+                ? l10n.dohDetail_hostsCount(totalCount)
+                : l10n.dohDetail_hostsFilteredCount(shownCount, totalCount),
             style: theme.textTheme.bodySmall?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
             ),
@@ -1146,30 +1205,6 @@ class _DnsRecordsSheetState extends State<_DnsRecordsSheet> {
       ),
     );
   }
-}
-
-class _DnsRecordsHeaderDelegate extends SliverPersistentHeaderDelegate {
-  _DnsRecordsHeaderDelegate({required this.child});
-
-  final Widget child;
-
-  @override
-  double get minExtent => 84;
-  @override
-  double get maxExtent => 84;
-
-  @override
-  Widget build(
-    BuildContext context,
-    double shrinkOffset,
-    bool overlapsContent,
-  ) {
-    return Material(color: Colors.transparent, child: child);
-  }
-
-  @override
-  bool shouldRebuild(covariant _DnsRecordsHeaderDelegate oldDelegate) =>
-      oldDelegate.child != child;
 }
 
 class _DnsRecordGroupCard extends StatefulWidget {
@@ -1226,19 +1261,22 @@ class _DnsRecordGroupCardState extends State<_DnsRecordGroupCard> {
                           maxLines: 1,
                         ),
                       ),
-                      InkWell(
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: () {
+                      IconButton(
+                        tooltip: l10n.common_copy,
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints(
+                          minWidth: 36,
+                          minHeight: 36,
+                        ),
+                        padding: const EdgeInsets.all(6),
+                        iconSize: 16,
+                        onPressed: () {
                           Clipboard.setData(ClipboardData(text: group.host));
                           ToastService.showInfo(l10n.dohDetail_recordCopied);
                         },
-                        child: Padding(
-                          padding: const EdgeInsets.all(6),
-                          child: Icon(
-                            Symbols.content_copy_rounded,
-                            size: 16,
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
+                        icon: Icon(
+                          Symbols.content_copy_rounded,
+                          color: theme.colorScheme.onSurfaceVariant,
                         ),
                       ),
                       if (hasDetails)
@@ -1372,10 +1410,7 @@ class _StatusChip extends StatelessWidget {
         children: [
           Icon(icon, size: 13, color: fg),
           const SizedBox(width: 4),
-          Text(
-            label,
-            style: theme.textTheme.labelSmall?.copyWith(color: fg),
-          ),
+          Text(label, style: theme.textTheme.labelSmall?.copyWith(color: fg)),
         ],
       ),
     );
@@ -1405,11 +1440,7 @@ class _RecordSection extends StatelessWidget {
       children: [
         Row(
           children: [
-            Icon(
-              icon,
-              size: 14,
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
+            Icon(icon, size: 14, color: theme.colorScheme.onSurfaceVariant),
             const SizedBox(width: 6),
             Text(
               label,
@@ -1420,21 +1451,19 @@ class _RecordSection extends StatelessWidget {
               ),
             ),
             const Spacer(),
-            InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: () {
+            IconButton(
+              tooltip: context.l10n.common_copy,
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+              padding: const EdgeInsets.all(4),
+              iconSize: 14,
+              onPressed: () {
                 Clipboard.setData(ClipboardData(text: copyText));
-                ToastService.showInfo(
-                  context.l10n.dohDetail_recordCopied,
-                );
+                ToastService.showInfo(context.l10n.dohDetail_recordCopied);
               },
-              child: Padding(
-                padding: const EdgeInsets.all(4),
-                child: Icon(
-                  Symbols.content_copy_rounded,
-                  size: 14,
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
+              icon: Icon(
+                Symbols.content_copy_rounded,
+                color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
           ],

@@ -171,7 +171,10 @@ class _DohSettingsCardInner extends StatelessWidget {
         // 仅在开启 DOH 后显示以下内容
         if (settings.dohEnabled) ...[
           // 证书引导（iOS: 安装引导，其他平台: per-device 开关；macOS 钥匙串自动处理）
-          if (!Platform.isMacOS) _CertGuide(isApplying: isApplying),
+          // Windows 由 WebView2 启动参数只信任设备 CA，不再需要引导系统证书；
+          // Android 暂不开放设备证书，二者都不在这里展示。
+          if (!Platform.isMacOS && !Platform.isWindows && !Platform.isAndroid)
+            _CertGuide(isApplying: isApplying),
 
           // 状态区域（含启动失败提示）
           Column(
@@ -215,23 +218,21 @@ class _DohSettingsCardInner extends StatelessWidget {
                 _buildFailureHint(context, theme, proxyService),
             ],
           ),
-
-          // 更多设置入口
-          ListTile(
-            leading: const Icon(Symbols.tune_rounded),
-            title: Text(context.l10n.dohSettings_moreSettings),
-            subtitle: Text(context.l10n.dohSettings_moreSettingsDesc),
-            trailing: const Icon(Symbols.chevron_right_rounded, size: 20),
-            onTap: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => const DohDetailSettingsPage(),
-                ),
-              );
-            },
-          ),
         ],
+        // 高级设置不依赖 DoH 已开启：用户可以先把自定义服务器、ECH、IPv6
+        // 配置好，再回来打开开关，不必为了改一个地址先启用代理。
+        ListTile(
+          leading: const Icon(Symbols.tune_rounded),
+          title: Text(context.l10n.dohSettings_moreSettings),
+          subtitle: Text(context.l10n.dohSettings_moreSettingsDesc),
+          trailing: const Icon(Symbols.chevron_right_rounded, size: 20),
+          onTap: () {
+            Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const DohDetailSettingsPage()),
+            );
+          },
+        ),
       ],
     );
   }
@@ -273,63 +274,73 @@ class _DohSettingsCardInner extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
       child: Row(
         children: [
-          AnimatedSwitcher(
-            duration: const Duration(milliseconds: 200),
-            child: standby
-                ? _buildStatusChip(
+          Expanded(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 200),
+                  child: standby
+                      ? _buildStatusChip(
+                          theme,
+                          key: const ValueKey('standby'),
+                          icon: Symbols.pause_circle_rounded,
+                          label: context.l10n.dohSettings_standby,
+                          color: theme.colorScheme.secondary,
+                        )
+                      : showLoading
+                      ? _buildStatusChip(
+                          theme,
+                          key: const ValueKey('applying'),
+                          customIcon: SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: theme.colorScheme.primary,
+                            ),
+                          ),
+                          label:
+                              service.restartPhase.value ==
+                                  GatewayRestartPhase.stopping
+                              ? '正在停止…'
+                              : service.wasRunningBeforeApply
+                              ? context.l10n.dohSettings_restarting
+                              : context.l10n.dohSettings_starting,
+                          color: theme.colorScheme.primary,
+                        )
+                      : _buildStatusChip(
+                          theme,
+                          key: ValueKey(
+                            'status_${isRunning}_${service.lastStartFailed}',
+                          ),
+                          icon: isRunning
+                              ? Symbols.check_circle_rounded
+                              : service.lastStartFailed
+                              ? Symbols.error_rounded
+                              : Symbols.hourglass_top_rounded,
+                          label: isRunning
+                              ? context.l10n.dohSettings_proxyRunning
+                              : context.l10n.dohSettings_proxyNotStarted,
+                          color: isRunning
+                              ? Colors.green
+                              : theme.colorScheme.error,
+                        ),
+                ),
+                if (port != null && isRunning)
+                  _buildStatusChip(
                     theme,
-                    key: const ValueKey('standby'),
-                    icon: Symbols.pause_circle_rounded,
-                    label: context.l10n.dohSettings_standby,
+                    icon: Symbols.lan_rounded,
+                    label: context.l10n.dohSettings_port(port),
                     color: theme.colorScheme.secondary,
-                  )
-                : showLoading
-                ? _buildStatusChip(
-                    theme,
-                    key: const ValueKey('applying'),
-                    customIcon: SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: theme.colorScheme.primary,
-                      ),
-                    ),
-                    label:
-                        service.restartPhase.value ==
-                            GatewayRestartPhase.stopping
-                        ? '正在停止…'
-                        : service.wasRunningBeforeApply
-                        ? context.l10n.dohSettings_restarting
-                        : context.l10n.dohSettings_starting,
-                    color: theme.colorScheme.primary,
-                  )
-                : _buildStatusChip(
-                    theme,
-                    key: ValueKey(
-                      'status_${isRunning}_${service.lastStartFailed}',
-                    ),
-                    icon: isRunning
-                        ? Symbols.check_circle_rounded
-                        : service.lastStartFailed
-                        ? Symbols.error_rounded
-                        : Symbols.hourglass_top_rounded,
-                    label: isRunning
-                        ? context.l10n.dohSettings_proxyRunning
-                        : context.l10n.dohSettings_proxyNotStarted,
-                    color: isRunning ? Colors.green : theme.colorScheme.error,
                   ),
-          ),
-          const SizedBox(width: 12),
-          if (port != null && isRunning)
-            _buildStatusChip(
-              theme,
-              icon: Symbols.lan_rounded,
-              label: context.l10n.dohSettings_port(port),
-              color: theme.colorScheme.secondary,
+              ],
             ),
+          ),
           if (isRunning) ...[
-            const Spacer(),
+            const SizedBox(width: 4),
             IconButton(
               onPressed: isApplying
                   ? null
@@ -340,7 +351,7 @@ class _DohSettingsCardInner extends StatelessWidget {
             ),
           ],
           if (standby) ...[
-            const Spacer(),
+            const SizedBox(width: 4),
             TextButton(
               onPressed: isApplying
                   ? null
@@ -403,16 +414,23 @@ class _DohSettingsCardInner extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 4),
-                  GestureDetector(
-                    onTap: () {
+                  IconButton(
+                    tooltip: S.current.common_copy,
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 32,
+                    ),
+                    padding: const EdgeInsets.all(4),
+                    iconSize: 14,
+                    onPressed: () {
                       Clipboard.setData(
                         ClipboardData(text: proxyService.lastError!),
                       );
                       ToastService.showInfo(S.current.dohSettings_errorCopied);
                     },
-                    child: Icon(
+                    icon: Icon(
                       Symbols.content_copy_rounded,
-                      size: 14,
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
@@ -447,9 +465,13 @@ class _DohSettingsCardInner extends StatelessWidget {
           else if (icon != null)
             Icon(icon, size: 14, color: color),
           const SizedBox(width: 6),
-          Text(
-            label,
-            style: theme.textTheme.labelSmall?.copyWith(color: color),
+          Flexible(
+            child: Text(
+              label,
+              style: theme.textTheme.labelSmall?.copyWith(color: color),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         ],
       ),
@@ -519,50 +541,38 @@ class _CertGuideState extends State<_CertGuide> {
   }
 
   Future<void> _loadState() async {
-    if (CertPreferenceService.isPerDeviceRequired) {
-      // iOS: 需要安装引导; macOS: 钥匙串自动处理，无需引导
-      if (Platform.isIOS) {
-        final installed = await PerDeviceCertService.instance.isCertInstalled();
-        if (mounted) {
-          setState(() {
-            _installed = installed;
-            _loading = false;
-          });
-        }
-      } else if (Platform.isWindows) {
-        // Windows: per-device 强制(共享内置 CA 绝不进系统信任库),
-        // 仍需检测设备 CA 是否已进用户根信任库并给出安装引导
-        final installed = await WindowsCertTrustService.instance.isInstalled();
-        if (mounted) {
-          setState(() {
-            _installed = installed;
-            _loading = false;
-          });
-        }
-      } else {
-        // macOS: per-device 强制启用，钥匙串自动添加，不显示引导
-        if (mounted) {
-          setState(() {
-            _loading = false;
-          });
-        }
-      }
-    } else {
-      final usePerDevice = await CertPreferenceService.usePerDevice();
+    // macOS 自动写钥匙串；Windows 由 WebView2 的 SPKI 白名单自动信任；
+    // Android 暂不开放设备证书。这三者都不需要展示证书步骤。
+    if (Platform.isMacOS || Platform.isWindows || Platform.isAndroid) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+    // iOS: 需要安装描述文件；Linux 强制设备证书，只展示已启用状态。
+    if (Platform.isIOS) {
+      final installed = await PerDeviceCertService.instance.isCertInstalled();
       if (mounted) {
         setState(() {
-          _perDeviceEnabled = usePerDevice;
+          _installed = installed;
           _loading = false;
         });
       }
+      return;
     }
-  }
-
-  Future<void> _installWindowsCert() async {
-    final ok = await WindowsCertTrustService.instance.install();
-    if (!mounted) return;
-    if (ok) {
-      setState(() => _installed = true);
+    if (CertPreferenceService.isPerDeviceRequired) {
+      if (mounted) {
+        setState(() {
+          _perDeviceEnabled = true;
+          _loading = false;
+        });
+      }
+      return;
+    }
+    final usePerDevice = await CertPreferenceService.usePerDevice();
+    if (mounted) {
+      setState(() {
+        _perDeviceEnabled = usePerDevice;
+        _loading = false;
+      });
     }
   }
 
@@ -578,7 +588,13 @@ class _CertGuideState extends State<_CertGuide> {
     if (mounted) setState(() => _perDeviceEnabled = value);
 
     // 重启代理以应用新证书
-    await NetworkSettingsService.instance.restartProxy();
+    final ok = await NetworkSettingsService.instance.restartProxy();
+    if (!mounted) return;
+    if (ok) {
+      ToastService.showInfo(context.l10n.dohSettings_proxyRunning);
+    } else {
+      ToastService.showError(context.l10n.dohSettings_proxyStartFailed);
+    }
   }
 
   @override
@@ -589,8 +605,8 @@ class _CertGuideState extends State<_CertGuide> {
 
     final l10n = context.l10n;
 
-    // macOS: per-device 强制但钥匙串自动处理，不显示引导
-    if (Platform.isMacOS) {
+    // macOS / Windows / Android: 不需要用户安装系统证书，不显示引导。
+    if (Platform.isMacOS || Platform.isWindows || Platform.isAndroid) {
       return const SizedBox.shrink();
     }
 
@@ -627,48 +643,22 @@ class _CertGuideState extends State<_CertGuide> {
       );
     }
 
-    // Windows: per-device 强制,不显示开关;网关 MITM 依赖系统信任库,
-    // 未安装 CA 时 WebView2 全部握手失败,必须给出安装引导
-    // (certutil 用户级安装,系统弹框确认)
-    if (Platform.isWindows) {
+    // Linux 强制使用设备证书，但证书由 WPE 逐主机精确放行，不用用户操作。
+    if (CertPreferenceService.isPerDeviceRequired) {
       return ListTile(
-        leading: Icon(
-          _installed ? Symbols.verified_user_rounded : Symbols.security_rounded,
-          color: _installed ? Colors.green : theme.colorScheme.error,
-        ),
-        title: Text(
-          _installed
-              ? l10n.dohSettings_certInstalled
-              : l10n.dohSettings_certRequired,
-        ),
+        leading: Icon(Symbols.verified_user_rounded, color: Colors.green),
+        title: Text(l10n.dohSettings_perDeviceCert),
         subtitle: Text(
-          _installed
-              ? l10n.dohSettings_certReinstallHint
-              : l10n.dohSettings_certInstallHint,
+          l10n.dohSettings_perDeviceCertEnabledDesc,
           style: TextStyle(
             color: theme.colorScheme.onSurfaceVariant,
             fontSize: 12,
           ),
         ),
-        trailing: _installed
-            ? OutlinedButton(
-                onPressed: _installWindowsCert,
-                child: Text(l10n.dohSettings_certReinstall),
-              )
-            : FilledButton(
-                onPressed: _installWindowsCert,
-                child: Text(l10n.dohSettings_certInstall),
-              ),
       );
     }
 
-    // Android: 没有把设备 CA 装进系统信任库的通道，开启后范围内 HTTPS 会
-    // 全部证书错误（审计 Y1）。先隐藏开关，等有安装/校验流程再开放。
-    if (Platform.isAndroid) {
-      return const SizedBox.shrink();
-    }
-
-    // 其他平台: per-device 证书开关
+    // 仍允许可选的平台：设备独有证书开关。
     return SwitchListTile(
       secondary: Icon(
         _perDeviceEnabled

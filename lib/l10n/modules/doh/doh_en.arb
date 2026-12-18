@@ -76,6 +76,14 @@
       }
     }
   },
+  "dohDetail_deleteServerInUseConfirm": "\"{name}\" is in use. Deleting it switches DNS back to the default; if it was also used for ECH, ECH returns to Same as DNS. Delete it?",
+  "@dohDetail_deleteServerInUseConfirm": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
   "dohDetail_dnsCacheCleared": "DNS cache cleared",
   "dohDetail_dnsCacheDesc": "Currently cached {count} domains. Proxy mode and query mode share cache, background refresh when TTL is near expiry.",
   "@dohDetail_dnsCacheDesc": {
@@ -186,6 +194,50 @@
   "dohSettings_errorCopied": "Error message copied",
   "dohSettings_moreSettings": "More Settings",
   "dohSettings_moreSettingsDesc": "Servers, IPv6, ECH, etc.",
+  "dohDetail_applying": "Applying network settings…",
+  "dohDetail_disabledConfigHint": "DoH is off. You can configure servers and resolution options now; they apply when you turn DoH on.",
+  "dohDetail_serverTestHint": "Speed test measures only connection and TLS handshake time, not DNS query results.",
+  "dohDetail_testFailed": "Failed",
+  "dohDetail_retest": "Test again",
+  "dohDetail_testAllSummary": "Test complete: {ok} available, {failed} failed",
+  "@dohDetail_testAllSummary": {
+    "placeholders": {
+      "ok": {
+        "type": "int"
+      },
+      "failed": {
+        "type": "int"
+      }
+    }
+  },
+  "dohDetail_fieldRequired": "This field is required",
+  "dohDetail_urlInvalid": "Enter a valid HTTPS address with a host name",
+  "dohDetail_duplicateServer": "This DoH address is already in the list",
+  "dohDetail_invalidIp": "Enter a valid IPv4 or IPv6 address",
+  "dohDetail_invalidBootstrapIps": "Invalid bootstrap IP: {items}",
+  "@dohDetail_invalidBootstrapIps": {
+    "placeholders": {
+      "items": {
+        "type": "String"
+      }
+    }
+  },
+  "dohDetail_serverAdded": "Server added",
+  "dohDetail_serverUpdated": "Server updated",
+  "dohDetail_serverDeleted": "Server deleted",
+  "dohDetail_saveServerFailed": "Couldn't save the server",
+  "dohDetail_loadDnsRecordsFailed": "Couldn't load DNS records",
+  "dohDetail_hostsFilteredCount": "Showing {shown} of {total} hosts",
+  "@dohDetail_hostsFilteredCount": {
+    "placeholders": {
+      "shown": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
   "dohSettings_perDeviceCert": "Per-Device Certificate",
   "dohSettings_perDeviceCertDisabledDesc": "Enable to generate a unique CA certificate per device for better security",
   "dohSettings_perDeviceCertEnabledDesc": "Enabled, each device uses its own CA certificate",

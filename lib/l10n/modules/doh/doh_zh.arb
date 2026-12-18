@@ -76,6 +76,14 @@
       }
     }
   },
+  "dohDetail_deleteServerInUseConfirm": "\"{name}\" 正在被使用。删除后会改用默认 DNS；如果它也用于 ECH，ECH 会改为与 DNS 相同。确定删除吗？",
+  "@dohDetail_deleteServerInUseConfirm": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
   "dohDetail_dnsCacheCleared": "DNS 缓存已清空",
   "dohDetail_dnsCacheDesc": "当前已缓存 {count} 个域名。代理模式和查询模式共用缓存，TTL 临近到期会后台刷新。",
   "@dohDetail_dnsCacheDesc": {
@@ -186,6 +194,50 @@
   "dohSettings_errorCopied": "已复制错误信息",
   "dohSettings_moreSettings": "更多设置",
   "dohSettings_moreSettingsDesc": "服务器、IPv6、ECH 等",
+  "dohDetail_applying": "正在应用网络设置…",
+  "dohDetail_disabledConfigHint": "DoH 已关闭；可先配置服务器与解析选项，开启后生效。",
+  "dohDetail_serverTestHint": "测速仅检测连接与 TLS 握手耗时，不代表 DNS 查询结果。",
+  "dohDetail_testFailed": "失败",
+  "dohDetail_retest": "重新测速",
+  "dohDetail_testAllSummary": "测速完成：{ok} 个可用，{failed} 个失败",
+  "@dohDetail_testAllSummary": {
+    "placeholders": {
+      "ok": {
+        "type": "int"
+      },
+      "failed": {
+        "type": "int"
+      }
+    }
+  },
+  "dohDetail_fieldRequired": "请填写此项",
+  "dohDetail_urlInvalid": "请输入有效的 HTTPS 地址（需包含域名）",
+  "dohDetail_duplicateServer": "该 DoH 地址已在列表中",
+  "dohDetail_invalidIp": "请输入有效的 IPv4 或 IPv6 地址",
+  "dohDetail_invalidBootstrapIps": "Bootstrap IP 格式不正确：{items}",
+  "@dohDetail_invalidBootstrapIps": {
+    "placeholders": {
+      "items": {
+        "type": "String"
+      }
+    }
+  },
+  "dohDetail_serverAdded": "已添加服务器",
+  "dohDetail_serverUpdated": "服务器已更新",
+  "dohDetail_serverDeleted": "服务器已删除",
+  "dohDetail_saveServerFailed": "保存服务器失败",
+  "dohDetail_loadDnsRecordsFailed": "读取 DNS 记录失败",
+  "dohDetail_hostsFilteredCount": "显示 {shown} / 共 {total} 个域名",
+  "@dohDetail_hostsFilteredCount": {
+    "placeholders": {
+      "shown": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
   "dohSettings_perDeviceCert": "设备独有证书",
   "dohSettings_perDeviceCertDisabledDesc": "启用后每台设备生成独立的 CA 证书，更安全",
   "dohSettings_perDeviceCertEnabledDesc": "已启用，每台设备使用独立 CA 证书",

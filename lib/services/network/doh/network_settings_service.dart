@@ -32,6 +32,7 @@ import 'cfhub_api.dart';
 import 'cfhub_probe_auth_service.dart';
 import 'custom_node_input.dart';
 import 'doh_resolver.dart';
+import 'doh_server_rules.dart';
 import 'gateway_proxy_state.dart';
 import 'webview_mitm_policy.dart';
 import '../doh_proxy/proxy_leaf_trust.dart';
@@ -601,8 +602,27 @@ class NetworkSettingsService {
     final proxyPort = prefs.getInt(_proxyPortKey);
     await prefs.remove('doh_multi_ip');
     final preferIPv6 = prefs.getBool(_preferIPv6Key) ?? false;
-    final serverIp = prefs.getString(_serverIpKey);
+    final storedServerIp = prefs.getString(_serverIpKey);
+    final serverIp =
+        storedServerIp != null && validateDohIp(storedServerIp) == null
+        ? storedServerIp.trim()
+        : null;
+    if (storedServerIp != null && serverIp == null) {
+      await prefs.remove(_serverIpKey);
+    }
     final echServer = prefs.getString(_echServerKey);
+    // 旧版本删除自定义服务器时不会清理 ECH 引用，启动时顺手校正，避免
+    // 界面显示「与 DNS 相同」而实际仍拿悬空地址去查 ECH。
+    final availableServerUrls = {
+      for (final server in [..._builtInServers, ...custom]) server.url,
+    };
+    final resolvedEchServer =
+        echServer != null && availableServerUrls.contains(echServer)
+        ? echServer
+        : null;
+    if (echServer != null && resolvedEchServer == null) {
+      await prefs.remove(_echServerKey);
+    }
     final gatewayEnabled = prefs.getBool(_gatewayEnabledKey) ?? true;
     // 安卓默认开：内置网页按请求转发到上游，和 App 自己的请求走同一种连接（h2 + 同一指纹）；
     // 原样字节拷贝的 h1 MITM 上游只能谈 HTTP/1.1，指纹与原生请求对不上
@@ -612,7 +632,7 @@ class NetworkSettingsService {
     notifier.value = NetworkSettings(
       dohEnabled: dohEnabled,
       selectedServerUrl: resolvedSelected,
-      echServerUrl: echServer,
+      echServerUrl: resolvedEchServer,
       customServers: custom,
       proxyPort: proxyPort,
       preferIPv6: preferIPv6,
@@ -665,6 +685,8 @@ class NetworkSettingsService {
   Future<void> setSelectedServer(String url) async {
     final prefs = _prefs;
     if (prefs == null) return;
+    if (notifier.value.selectedServerUrl == url) return;
+    if (!servers.any((server) => server.url == url)) return;
     notifier.value = notifier.value.copyWith(selectedServerUrl: url);
     _updateResolverServer();
     if (current.dohEnabled) {
@@ -675,87 +697,191 @@ class NetworkSettingsService {
     _touch(); // 在代理状态更新完成后触发
   }
 
-  Future<void> addCustomServer(DohServer server) async {
+  /// 添加自定义 DoH 服务器。
+  ///
+  /// 返回是否真正写入；地址不合法、重复或 Bootstrap IP 有误时拒绝保存，
+  /// 不让一个以后必坏的值进入持久化配置。
+  Future<bool> addCustomServer(DohServer server) async {
     final prefs = _prefs;
-    if (prefs == null) return;
-    final updated = [...notifier.value.customServers, server];
+    if (prefs == null) return false;
+    final normalized = _normalizeCustomServer(
+      server,
+      existingUrls: servers.map((item) => item.url),
+    );
+    if (normalized == null) return false;
+    final updated = [...notifier.value.customServers, normalized];
     notifier.value = notifier.value.copyWith(customServers: updated);
     await prefs.setString(
       _dohCustomKey,
       jsonEncode(updated.map((e) => e.toJson()).toList()),
     );
     _touch();
+    return true;
   }
 
-  Future<void> updateCustomServer(
+  /// 更新自定义 DoH 服务器。
+  ///
+  /// 除了名称和地址，Bootstrap IP 也会影响真实连接。以前只在选中地址变化时
+  /// 才重启网关，改 Bootstrap IP 或 ECH 指向的地址不会生效；现在一并处理。
+  Future<bool> updateCustomServer(
     DohServer oldServer,
     DohServer newServer,
   ) async {
     final prefs = _prefs;
-    if (prefs == null) return;
-    final updated = notifier.value.customServers
-        .map((s) => s.url == oldServer.url ? newServer : s)
+    if (prefs == null) return false;
+    final previous = notifier.value;
+    if (!previous.customServers.any((s) => s.url == oldServer.url)) {
+      return false;
+    }
+    final normalized = _normalizeCustomServer(
+      newServer,
+      existingUrls: servers
+          .where((s) => s.url != oldServer.url)
+          .map((s) => s.url),
+      editingUrl: oldServer.url,
+    );
+    if (normalized == null) return false;
+
+    final refs = remapDohServerReferences(
+      selectedUrl: previous.selectedServerUrl,
+      echServerUrl: previous.echServerUrl,
+      oldUrl: oldServer.url,
+      newUrl: normalized.url,
+    );
+    final updated = previous.customServers
+        .map((s) => s.url == oldServer.url ? normalized : s)
         .toList();
-    final selectedUrl = notifier.value.selectedServerUrl;
-    final newSelected = selectedUrl == oldServer.url
-        ? newServer.url
-        : selectedUrl;
+    final selectedRefChanged = refs.selectedUrl != previous.selectedServerUrl;
+    final echRefChanged = refs.echServerUrl != previous.echServerUrl;
+    final bootstrapChanged = !listEquals(
+      oldServer.bootstrapIps,
+      normalized.bootstrapIps,
+    );
+    final bootstrapUsedByEffectiveServer =
+        bootstrapChanged &&
+        (refs.selectedUrl == normalized.url ||
+            refs.echServerUrl == normalized.url);
+    final runtimeChanged =
+        selectedRefChanged || echRefChanged || bootstrapUsedByEffectiveServer;
+
     notifier.value = notifier.value.copyWith(
       customServers: updated,
-      selectedServerUrl: newSelected,
+      selectedServerUrl: refs.selectedUrl,
+      echServerUrl: () => refs.echServerUrl,
     );
-    if (newSelected != selectedUrl) {
+
+    await prefs.setString(
+      _dohCustomKey,
+      jsonEncode(updated.map((e) => e.toJson()).toList()),
+    );
+    if (selectedRefChanged) {
+      await prefs.setString(_dohSelectedKey, refs.selectedUrl);
+    }
+    if (echRefChanged) {
+      if (refs.echServerUrl == null) {
+        await prefs.remove(_echServerKey);
+      } else {
+        await prefs.setString(_echServerKey, refs.echServerUrl!);
+      }
+    }
+
+    if (runtimeChanged) {
       _updateResolverServer();
       _clearResolvedHostCache();
       _scheduleApplyProxyState();
     }
-    await prefs.setString(
-      _dohCustomKey,
-      jsonEncode(updated.map((e) => e.toJson()).toList()),
-    );
-    if (newSelected != selectedUrl) {
-      await prefs.setString(_dohSelectedKey, newSelected);
-    }
     _touch();
+    return true;
   }
 
-  Future<void> removeCustomServer(DohServer server) async {
+  /// 删除自定义 DoH 服务器，并同步清理 DNS / ECH 对它的引用。
+  Future<bool> removeCustomServer(DohServer server) async {
     final prefs = _prefs;
-    if (prefs == null) return;
-    final updated = notifier.value.customServers
+    if (prefs == null) return false;
+    final previous = notifier.value;
+    if (!previous.customServers.any((s) => s.url == server.url)) {
+      return false;
+    }
+    final updated = previous.customServers
         .where((s) => s.url != server.url)
         .toList();
-    final resolvedSelected = _resolveSelected(
-      notifier.value.selectedServerUrl,
-      updated,
+    final refs = removeDohServerReferences(
+      selectedUrl: previous.selectedServerUrl,
+      echServerUrl: previous.echServerUrl,
+      removedUrl: server.url,
+      fallbackSelectedUrl: _resolveSelected(
+        previous.selectedServerUrl,
+        updated,
+      ),
     );
+    final selectedChanged = refs.selectedUrl != previous.selectedServerUrl;
+    final echChanged = refs.echServerUrl != previous.echServerUrl;
     notifier.value = notifier.value.copyWith(
       customServers: updated,
-      selectedServerUrl: resolvedSelected,
+      selectedServerUrl: refs.selectedUrl,
+      echServerUrl: () => refs.echServerUrl,
     );
-    _updateResolverServer();
-    _clearResolvedHostCache();
+
     await prefs.setString(
       _dohCustomKey,
       jsonEncode(updated.map((e) => e.toJson()).toList()),
     );
+    if (selectedChanged) {
+      await prefs.setString(_dohSelectedKey, refs.selectedUrl);
+    }
+    if (echChanged) {
+      if (refs.echServerUrl == null) {
+        await prefs.remove(_echServerKey);
+      } else {
+        await prefs.setString(_echServerKey, refs.echServerUrl!);
+      }
+    }
+
+    if (selectedChanged || echChanged) {
+      _updateResolverServer();
+      _clearResolvedHostCache();
+      _scheduleApplyProxyState();
+    }
     _touch();
+    return true;
   }
 
   Future<void> resetDefaultServers() async {
     final prefs = _prefs;
     if (prefs == null) return;
+    final previous = notifier.value;
     final resolvedSelected = _resolveSelected(
-      notifier.value.selectedServerUrl,
+      previous.selectedServerUrl,
       const [],
     );
-    notifier.value = notifier.value.copyWith(
+    final builtInUrls = _builtInServers.map((s) => s.url).toSet();
+    final nextEch = builtInUrls.contains(previous.echServerUrl)
+        ? previous.echServerUrl
+        : null;
+    final runtimeChanged =
+        resolvedSelected != previous.selectedServerUrl ||
+        nextEch != previous.echServerUrl;
+    notifier.value = previous.copyWith(
       customServers: const [],
       selectedServerUrl: resolvedSelected,
+      echServerUrl: () => nextEch,
     );
-    _updateResolverServer();
-    _clearResolvedHostCache();
     await prefs.setString(_dohCustomKey, jsonEncode([]));
+    if (resolvedSelected != previous.selectedServerUrl) {
+      await prefs.setString(_dohSelectedKey, resolvedSelected);
+    }
+    if (nextEch != previous.echServerUrl) {
+      if (nextEch == null) {
+        await prefs.remove(_echServerKey);
+      } else {
+        await prefs.setString(_echServerKey, nextEch);
+      }
+    }
+    if (runtimeChanged) {
+      _updateResolverServer();
+      _clearResolvedHostCache();
+      _scheduleApplyProxyState();
+    }
     _touch();
   }
 
@@ -775,6 +901,8 @@ class NetworkSettingsService {
     if (prefs == null) return;
     final trimmed = ip?.trim();
     final value = (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+    if (value != null && validateDohIp(value) != null) return;
+    if (notifier.value.serverIp == value) return;
     notifier.value = notifier.value.copyWith(serverIp: () => value);
     _clearResolvedHostCache();
     if (value != null) {
@@ -789,6 +917,8 @@ class NetworkSettingsService {
   Future<void> setEchServer(String? url) async {
     final prefs = _prefs;
     if (prefs == null) return;
+    if (url != null && !servers.any((server) => server.url == url)) return;
+    if (notifier.value.echServerUrl == url) return;
     notifier.value = notifier.value.copyWith(echServerUrl: () => url);
     _clearResolvedHostCache();
     if (url != null) {
@@ -2108,6 +2238,33 @@ class NetworkSettingsService {
     final allServers = [..._builtInServers, ...customServers];
     final found = allServers.any((s) => s.url == selected);
     return found ? selected : _defaultServerUrl;
+  }
+
+  /// 统一清洗自定义服务器输入，非法内容返回 null，不写入持久化状态。
+  DohServer? _normalizeCustomServer(
+    DohServer server, {
+    required Iterable<String> existingUrls,
+    String? editingUrl,
+  }) {
+    final name = server.name.trim();
+    final url = canonicalDohServerUrl(server.url);
+    if (name.isEmpty) return null;
+    if (validateDohServerUrl(
+          url,
+          existingUrls: existingUrls,
+          editingUrl: editingUrl,
+        ) !=
+        null) {
+      return null;
+    }
+    final bootstrap = parseDohBootstrapIps(server.bootstrapIps.join(','));
+    if (bootstrap.invalid.isNotEmpty) return null;
+    return DohServer(
+      name: name,
+      url: url,
+      bootstrapIps: bootstrap.ips,
+      isCustom: true,
+    );
   }
 
   /// 根据 URL 查找服务器配置（公共加速不在列表里，但也要能查到）
