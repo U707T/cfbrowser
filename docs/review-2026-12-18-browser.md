@@ -50,3 +50,13 @@
 - `dart run tool/gen_l10n.dart --check` 通过；其余发版验收（CI、tag、Release、附件）在发版后补记。
 
 测试进程没有 Android 真机、WebView2/WebKit 桌面壳和完整 `doh_proxy.dll`；权限系统弹窗、真实文件选择器与真实网页上传只完成了 Dart 侧逻辑和组件测试，需要真机/桌面端继续验收。
+
+## 四、1.6.4 发版验收
+
+- 版本提交：`324ed6595fe4458c703b25c49802ce42d1e61fa0`（`chore: bump version to 1.6.4`），`pubspec.yaml` 为 `1.6.4+2026121816`；附注标签 `v1.6.4` 解引用后指向同一提交，`origin/main` 与标签均已推送。
+- `main` 推送 CI [50261934566](https://github.com/U707T/cfbrowser/actions/runs/50261934566)：`analyze-and-test` 与 `build-android` 均成功。
+- `v1.6.4` 标签 CI [50261943261](https://github.com/U707T/cfbrowser/actions/runs/50261943261)：`analyze-and-test`（含 Check release version、Analyze、Targeted tests）与 `build-android`（含签名校验、上传、Create release）均成功，整体结论 `success`，运行提交为上述版本提交。
+- [GitHub Release v1.6.4](https://github.com/U707T/cfbrowser/releases/tag/v1.6.4) 已发布（`publishedAt: 2026-12-18T09:21:11Z`），非草稿、非预发布；两张附件均为 `uploaded`：
+  - `cfbrowser-arm64-v8a.apk`：53,198,998 字节，SHA-256 `b5d8c1b5a4fa2bc98231cb7b62e169caa2f6b3e827eb24c9d1c51fc1f1c8804d`。
+  - `cfbrowser-arm64-v8a.apk.sha256`：90 字节；下载后核对文本与 APK 的 SHA-256 一致。
+- 以上是本地检查与 CI 构建/发布验收，不等同于真机验收；文件选择、权限弹窗与站内授权仍需在 Android 真机继续验证。
