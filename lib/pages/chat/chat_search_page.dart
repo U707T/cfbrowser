@@ -15,6 +15,19 @@ import '../../widgets/common/smart_avatar.dart';
 import 'channel/chat_channel_page.dart';
 import 'chat_list_page.dart' show chatPreviewText;
 
+/// 聊天搜索请求代次（纯逻辑，便于单测）：新查询/清空都换一代，
+/// 迟到的旧结果与旧翻页一律丢弃。
+@visibleForTesting
+class ChatSearchQueryGeneration {
+  int _value = 0;
+
+  int get value => _value;
+
+  int begin() => ++_value;
+
+  bool isCurrent(int generation) => generation == _value;
+}
+
 /// 聊天消息搜索:[channelId] 非空=会话内搜索,空=全部会话
 class ChatSearchPage extends ConsumerStatefulWidget {
   final int? channelId;
@@ -35,6 +48,9 @@ class _ChatSearchPageState extends ConsumerState<ChatSearchPage> {
   Object? _error;
   String _activeQuery = '';
 
+  /// 查询代次:旧查询的迟到结果/翻页结果不许写状态
+  final ChatSearchQueryGeneration _generation = ChatSearchQueryGeneration();
+
   @override
   void dispose() {
     _debounce?.cancel();
@@ -47,10 +63,16 @@ class _ChatSearchPageState extends ConsumerState<ChatSearchPage> {
     _debounce = Timer(const Duration(milliseconds: 350), () {
       final query = term.trim();
       if (query.isEmpty) {
+        // 清空必须同步重置全部标志:在途请求的回调不会再被接受,
+        // 否则 _loading 永远停在 true(一直转圈)
+        _generation.begin();
         setState(() {
           _results = [];
           _activeQuery = '';
           _error = null;
+          _loading = false;
+          _loadingMore = false;
+          _hasMore = false;
         });
         return;
       }
@@ -59,55 +81,58 @@ class _ChatSearchPageState extends ConsumerState<ChatSearchPage> {
   }
 
   Future<void> _search(String query) async {
+    final generation = _generation.begin();
     setState(() {
       _loading = true;
       _error = null;
       _activeQuery = query;
+      _loadingMore = false;
+      _hasMore = false;
     });
     try {
       final result = await ref
           .read(discourseServiceProvider)
           .searchChatMessages(query, channelId: widget.channelId);
-      if (mounted && _activeQuery == query) {
-        setState(() {
-          _results = result.messages;
-          _hasMore = result.hasMore;
-          _loading = false;
-        });
-      }
+      if (!mounted || !_generation.isCurrent(generation)) return;
+      setState(() {
+        _results = result.messages;
+        _hasMore = result.hasMore;
+        _loading = false;
+      });
     } catch (e) {
-      if (mounted && _activeQuery == query) {
-        setState(() {
-          _error = e;
-          _loading = false;
-        });
-      }
+      if (!mounted || !_generation.isCurrent(generation)) return;
+      setState(() {
+        _error = e;
+        _loading = false;
+      });
     }
   }
 
   Future<void> _loadMore() async {
     if (_loadingMore || !_hasMore || _activeQuery.isEmpty) return;
+    // 页码/查询取快照:翻页期间改词就丢弃这次结果
+    final generation = _generation.value;
+    final query = _activeQuery;
+    final offset = _results.length;
     setState(() => _loadingMore = true);
     try {
       final result = await ref
           .read(discourseServiceProvider)
           .searchChatMessages(
-            _activeQuery,
+            query,
             channelId: widget.channelId,
-            offset: _results.length,
+            offset: offset,
           );
-      if (mounted) {
-        setState(() {
-          final existing = _results.map((m) => m.id).toSet();
-          _results.addAll(
-            result.messages.where((m) => !existing.contains(m.id)),
-          );
-          _hasMore = result.hasMore;
-          _loadingMore = false;
-        });
-      }
+      if (!mounted || !_generation.isCurrent(generation)) return;
+      setState(() {
+        final existing = _results.map((m) => m.id).toSet();
+        _results.addAll(result.messages.where((m) => !existing.contains(m.id)));
+        _hasMore = result.hasMore;
+        _loadingMore = false;
+      });
     } catch (_) {
-      if (mounted) setState(() => _loadingMore = false);
+      if (!mounted || !_generation.isCurrent(generation)) return;
+      setState(() => _loadingMore = false);
     }
   }
 

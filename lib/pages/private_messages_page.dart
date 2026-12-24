@@ -132,14 +132,16 @@ class _PrivateMessagesPageState extends ConsumerState<PrivateMessagesPage>
 
   /// 新建私信：收件人在编辑器内搜索选择（用户或可发私信的群组）。
   Future<void> _composeNewMessage() async {
-    final created = await showReplySheet(
+    await showReplySheet(
       context: context,
       composePrivateMessage: true,
+      // 私信成功返回 null(不带 Post)，靠回调刷新两个列表
+      onPrivateMessageSent: () {
+        if (!mounted) return;
+        ref.read(pmInboxProvider.notifier).refresh();
+        ref.read(pmSentProvider.notifier).refresh();
+      },
     );
-    if (!mounted || created == null) return;
-    // 新私信会同时进「收件箱」与「已发送」，两个都刷新
-    ref.read(pmInboxProvider.notifier).refresh();
-    ref.read(pmSentProvider.notifier).refresh();
   }
 
   @override

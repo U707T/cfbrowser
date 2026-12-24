@@ -40,6 +40,17 @@ class DohProxyService {
   String? _lastError;
   bool _processAuthRejected = false;
 
+  /// 是否真的由 FFI 原生库后端在跑（`_startWithFfi` 成功后置真）。
+  ///
+  /// [DohProxyFfi.isAvailable] 只是平台能力判断（Windows/Linux 恒为 true），
+  /// 原生库缺失时也为 true；停止与健康检查必须按这个「真实后端状态」分流，
+  /// 否则进程模式下会去查 FFI 状态，拿到 false 后 `_cleanup()`，把仍在运行
+  /// 并占着端口的子进程句柄丢掉。
+  bool _ffiBackendActive = false;
+
+  /// 原生库可用性探测结果（null = 还没探测过）。
+  bool? _nativeLibraryUsable;
+
   /// 当前网关是否回退到 `doh_proxy_bin` 进程模式（桌面预览，🟡7）。
   ///
   /// 进程模式的命令行只是 FFI 配置的子集，加速范围/CA/指纹/UA 等参数不会
@@ -211,9 +222,11 @@ class DohProxyService {
 
     _lastError = null;
 
-    // 根据平台选择启动方式
+    // 按真实后端状态选择启动方式：平台能力（isAvailable）在桌面恒为 true，
+    // 原生库缺失时会先白跑一次 FFI（并在回退进程模式后留下错误的「后端」
+    // 认知），所以这里先探测库能否真的加载。
     final bool started;
-    if (DohProxyFfi.isAvailable) {
+    if (_shouldTryFfiBackend()) {
       var result = await _startWithFfi(
         preferredPort,
         enableDoh,
@@ -429,6 +442,7 @@ class DohProxyService {
 
         _port = resultPort;
         _isRunning = true;
+        _ffiBackendActive = true;
         _currentStartConfig = startConfig;
         NetworkLogger.log('[DOH] FFI 代理已启动，端口: $_port');
         return true;
@@ -468,6 +482,8 @@ class DohProxyService {
     required DohProxyStartConfig startConfig,
   }) async {
     try {
+      // 进程模式：FFI 后端不再运行，_stop/_checkAlive 据此分流
+      _ffiBackendActive = false;
       final executablePath = await _getExecutablePath();
       if (executablePath == null) {
         _lastError = S.current.doh_executableNotFound;
@@ -628,12 +644,28 @@ class DohProxyService {
 
   /// 停止 DOH 代理
   Future<void> stop() async {
-    if (DohProxyFfi.isAvailable) {
-      await _enqueueFfiOp(() async {
-        await _stopWithFfi();
-      });
-    } else {
-      await _stopWithProcess();
+    // 按真实后端状态停止：桌面进程模式下即使平台支持 FFI 也要先杀子进程，
+    // 否则 _cleanup() 把 _process 清空后，子进程继续运行并占着端口。
+    switch (resolveDohProxyBackend(
+      hasProcess: _process != null,
+      // isolate 存在也要尝试停一次：FFI 启动失败/超时可能留下 Rust 侧 listener
+      ffiActive: _ffiBackendActive || _ffiSendPort != null,
+    )) {
+      case DohProxyBackend.process:
+        await _stopWithProcess();
+        // 混合态（进程在跑、FFI 侧还留着 isolate/listener）：进程停完再补一次
+        // FFI 停止，否则随后的 _cleanup() 清掉 _ffiBackendActive 后就再也停不掉
+        if (_ffiBackendActive || _ffiSendPort != null) {
+          await _enqueueFfiOp(() async {
+            await _stopWithFfi();
+          });
+        }
+      case DohProxyBackend.ffi:
+        await _enqueueFfiOp(() async {
+          await _stopWithFfi();
+        });
+      case DohProxyBackend.none:
+        break;
     }
     _cleanup();
   }
@@ -649,17 +681,18 @@ class DohProxyService {
   }
 
   Future<void> _stopWithProcess() async {
-    if (_process != null) {
-      NetworkLogger.log('[DOH] 停止代理进程...');
-      _process!.kill();
-      await _process!.exitCode.timeout(
-        const Duration(seconds: 5),
-        onTimeout: () {
-          _process!.kill(ProcessSignal.sigkill);
-          return -1;
-        },
-      );
-    }
+    // 先取本地引用：进程退出回调里的 _cleanup() 会把 _process 置空
+    final process = _process;
+    if (process == null) return;
+    NetworkLogger.log('[DOH] 停止代理进程...');
+    process.kill();
+    await process.exitCode.timeout(
+      const Duration(seconds: 5),
+      onTimeout: () {
+        process.kill(ProcessSignal.sigkill);
+        return -1;
+      },
+    );
   }
 
   void _cleanup() {
@@ -669,6 +702,7 @@ class DohProxyService {
     _port = null;
     _isRunning = false;
     _processModeRunning = false;
+    _ffiBackendActive = false;
     _currentStartConfig = null;
     // 注意：不清除 _lastError，保留用于 UI 展示
   }
@@ -817,19 +851,35 @@ class DohProxyService {
     return null;
   }
 
-  /// 检查代理是否真正存活（通过 FFI 查询 Rust 侧状态）
+  /// 检查代理是否真正存活（按真实后端分别检查）
   ///
   /// iOS 进入后台时系统会挂起进程，Rust 代理的 TCP listener 可能失效，
   /// 但 Dart 侧的 [_isRunning] 标志位不会自动更新。
-  /// 此方法通过 FFI 查询 Rust 侧的实际运行状态来检测这种不一致。
+  /// FFI 后端通过查询 Rust 侧的实际运行状态来检测这种不一致；子进程后端
+  /// 以进程句柄为准（进程退出回调会清理状态），不会误杀仍在运行的进程。
   ///
   /// 返回 true 表示代理正常运行，false 表示已停止或状态不一致。
   Future<bool> checkAlive() async {
     if (!_isRunning) return false;
-    if (!DohProxyFfi.isAvailable) {
-      // 进程模式：检查进程是否存活
-      return _process != null;
+    // 按真实后端状态检查：进程模式下即使平台支持 FFI 也不能去查 FFI 状态，
+    // 否则会把「进程还在跑」误判成已停止 → _cleanup() 丢掉句柄，端口一直被占。
+    switch (resolveDohProxyBackend(
+      hasProcess: _process != null,
+      ffiActive: _ffiBackendActive,
+    )) {
+      case DohProxyBackend.process:
+        // 子进程退出时会走 exitCode 回调并 _cleanup()，句柄在即为存活
+        return true;
+      case DohProxyBackend.ffi:
+        return _checkFfiAlive();
+      case DohProxyBackend.none:
+        NetworkLogger.log('[DOH] 健康检查: 后端已不在，同步 Dart 侧状态');
+        _cleanup();
+        return false;
     }
+  }
+
+  Future<bool> _checkFfiAlive() async {
     try {
       final status = await _callFfiStatus();
       final running = status['running'] as bool? ?? false;
@@ -843,6 +893,35 @@ class DohProxyService {
       NetworkLogger.log('[DOH] 健康检查异常: $e');
       return false;
     }
+  }
+
+  /// 是否值得尝试 FFI 后端启动（真实探测，不是平台能力）。
+  bool _shouldTryFfiBackend() {
+    final platformSupportsFfi = DohProxyFfi.isAvailable;
+    if (!platformSupportsFfi) return false;
+    final canFallback = DohProxyFfi.canFallbackToProcess;
+    return shouldTryFfiBackend(
+      platformSupportsFfi: platformSupportsFfi,
+      canFallbackToProcess: canFallback,
+      nativeLibraryUsable: canFallback ? _probeNativeLibrary() : true,
+    );
+  }
+
+  /// 探测原生库能否加载（缓存结果，失败只记一次日志）。
+  bool _probeNativeLibrary() {
+    final cached = _nativeLibraryUsable;
+    if (cached != null) return cached;
+    var usable = false;
+    try {
+      usable = DohProxyFfi.instance.initialize();
+    } catch (_) {
+      usable = false;
+    }
+    _nativeLibraryUsable = usable;
+    if (!usable) {
+      NetworkLogger.log('[DOH] 原生库不可用，桌面改用进程模式（doh_proxy_bin）');
+    }
+    return usable;
   }
 
   /// 获取代理 URL（用于配置 HTTP 客户端）
@@ -925,47 +1004,66 @@ class DohProxyService {
 
   /// 取出并清除「DoH 服务器拒绝了令牌」标记，true 表示需要重新申请令牌
   Future<bool> takeAuthRejected() async {
-    if (!DohProxyFfi.isAvailable) {
-      final rejected = _processAuthRejected;
-      _processAuthRejected = false;
-      return rejected;
+    // 与 stop()/checkAlive() 一致按真实后端分流：桌面缺原生库时走进程模式，
+    // 只看平台能力会永远读不到进程侧标记，还会每轮轮询白拉一次 FFI isolate
+    switch (resolveDohProxyBackend(
+      hasProcess: _process != null,
+      ffiActive: _ffiBackendActive || _ffiSendPort != null,
+    )) {
+      case DohProxyBackend.process:
+        final rejected = _processAuthRejected;
+        _processAuthRejected = false;
+        return rejected;
+      case DohProxyBackend.ffi:
+        return _enqueueFfiOp(() async {
+          final sendPort = await _ensureFfiIsolate();
+          final response = ReceivePort();
+          sendPort.send({
+            'cmd': 'take_auth_rejected',
+            'replyTo': response.sendPort,
+          });
+          final result = await _awaitFfiReply(response);
+          return result is Map && result['rejected'] == true;
+        });
+      case DohProxyBackend.none:
+        // 没有后端在跑：没有标记可读，也不要为此拉起 isolate
+        return false;
     }
-    return _enqueueFfiOp(() async {
-      final sendPort = await _ensureFfiIsolate();
-      final response = ReceivePort();
-      sendPort.send({
-        'cmd': 'take_auth_rejected',
-        'replyTo': response.sendPort,
-      });
-      final result = await _awaitFfiReply(response);
-      return result is Map && result['rejected'] == true;
-    });
   }
 
   /// 取出 Rust 侧新拉到的加速路由表 / 节点列表（取出即清），没有则 null
   Future<DohAccelUpdate?> takeAccelUpdate() async {
-    if (!DohProxyFfi.isAvailable) {
-      final update = _processAccelUpdate;
-      _processAccelUpdate = null;
-      return update;
+    // 与 takeAuthRejected 同理：按真实后端分流，进程模式读进程侧缓存
+    switch (resolveDohProxyBackend(
+      hasProcess: _process != null,
+      ffiActive: _ffiBackendActive || _ffiSendPort != null,
+    )) {
+      case DohProxyBackend.process:
+        final update = _processAccelUpdate;
+        _processAccelUpdate = null;
+        return update;
+      case DohProxyBackend.ffi:
+        return _enqueueFfiOp(() async {
+          final sendPort = await _ensureFfiIsolate();
+          final response = ReceivePort();
+          sendPort.send({'cmd': 'take_accel_update', 'replyTo': response.sendPort});
+          final result = await _awaitFfiReply(response);
+          if (result is! Map || result['ok'] != true) return null;
+          final data = result['data'];
+          if (data is! Map) return null;
+          final update = DohAccelUpdate(
+            routeTable: data['routeTable'] as String?,
+            nodes: data['nodes'] as String?,
+            nodesEnvelopeJson: data['nodesEnvelopeJson'] as String?,
+            selectState: data['selectState'] as String?,
+            reportAuthRejected: data['reportAuthRejected'] == true,
+          );
+          return update.isEmpty ? null : update;
+        });
+      case DohProxyBackend.none:
+        // 没有后端在跑：没有更新可读，也不要为此拉起 isolate
+        return null;
     }
-    return _enqueueFfiOp(() async {
-      final sendPort = await _ensureFfiIsolate();
-      final response = ReceivePort();
-      sendPort.send({'cmd': 'take_accel_update', 'replyTo': response.sendPort});
-      final result = await _awaitFfiReply(response);
-      if (result is! Map || result['ok'] != true) return null;
-      final data = result['data'];
-      if (data is! Map) return null;
-      final update = DohAccelUpdate(
-        routeTable: data['routeTable'] as String?,
-        nodes: data['nodes'] as String?,
-        nodesEnvelopeJson: data['nodesEnvelopeJson'] as String?,
-        selectState: data['selectState'] as String?,
-        reportAuthRejected: data['reportAuthRejected'] == true,
-      );
-      return update.isEmpty ? null : update;
-    });
   }
 
   /// 通知 Rust 侧网络环境变了（[sig] 来自 ConnectivityService.signatureOf）
@@ -1602,6 +1700,48 @@ class DohProxyService {
       _ffiSpawnFuture = null;
     }
   }
+}
+
+/// 代理的真实后端。
+enum DohProxyBackend {
+  /// `doh_proxy_bin` 子进程（桌面回退/进程模式）
+  process,
+
+  /// FFI 原生库（移动端主链路，桌面原生库可用时）
+  ffi,
+
+  /// 都没有在跑（停止操作应直接跳过，别为停止而拉起 isolate）
+  none,
+}
+
+/// 按真实后端状态决定停止/健康检查操作谁，而不是按平台能力。
+///
+/// [DohProxyFfi.isAvailable] 在 Windows/Linux 恒为 true；原生库缺失或已经
+/// 回退到子进程时，按平台能力分流会把操作打到不存在的后端：停止不杀子进程，
+/// 健康检查误判「已停止」后 `_cleanup()` 丢掉句柄，端口一直被占。
+@visibleForTesting
+DohProxyBackend resolveDohProxyBackend({
+  required bool hasProcess,
+  required bool ffiActive,
+}) {
+  if (hasProcess) return DohProxyBackend.process;
+  if (ffiActive) return DohProxyBackend.ffi;
+  return DohProxyBackend.none;
+}
+
+/// 是否值得尝试 FFI 后端启动。
+///
+/// 桌面（有进程模式可回退）只有探测到原生库真的能加载才走 FFI；移动端没有
+/// 回退路径，只能按平台能力直接试 FFI。
+@visibleForTesting
+bool shouldTryFfiBackend({
+  required bool platformSupportsFfi,
+  required bool canFallbackToProcess,
+  required bool nativeLibraryUsable,
+}) {
+  if (!platformSupportsFfi) return false;
+  if (!canFallbackToProcess) return true;
+  return nativeLibraryUsable;
 }
 
 List<String> _stringList(Object? value) =>

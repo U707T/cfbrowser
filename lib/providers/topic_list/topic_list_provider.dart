@@ -327,6 +327,8 @@ class TopicListNotifier extends AsyncNotifier<List<Topic>>
 
   Future<void> _refreshTopics({required bool silent}) async {
     final generation = ++_requestGeneration;
+    // 刷新重建列表:在途翻页拿的是旧快照,提交时必须作废
+    invalidatePagedRequests();
     final query = updateQuery;
     final filterParams = _currentFilterParams();
     if (!silent) {
@@ -382,6 +384,8 @@ class TopicListNotifier extends AsyncNotifier<List<Topic>>
     if (topicIds.isEmpty) return [];
     if (state.isLoading || state.value == null) return null;
     final generation = ++_requestGeneration;
+    // 置顶更新会改写列表头部:在途翻页是旧快照,提交时必须作废
+    invalidatePagedRequests();
     final query = updateQuery;
     final params = _currentFilterParams();
     final response = await ref
@@ -445,6 +449,11 @@ class TopicListNotifier extends AsyncNotifier<List<Topic>>
         paginationResult,
         advancePage: response.topics.isNotEmpty,
       );
+    }, merge: (loaded, latest) {
+      // 翻页基于发起时的快照拼接;期间已读同步/局部更新换掉的列表项实例
+      // 要以最新状态为准,否则提交会把红点/已读位回退到旧快照
+      final latestById = {for (final topic in latest) topic.id: topic};
+      return [for (final topic in loaded) latestById[topic.id] ?? topic];
     });
   }
 
@@ -479,6 +488,10 @@ class TopicListNotifier extends AsyncNotifier<List<Topic>>
           .read(topicTrackingStateProvider.notifier)
           .dismissUnreadTopics(categoryId: _categoryId);
     }
+    // 列表已整页清空:在途翻页的旧快照不能把已忽略的话题拼回来,
+    // 在途刷新的旧结果同样要作废(只作废翻页不 bump 代次,刷新回来还是旧列表)
+    _requestGeneration++;
+    invalidatePagedRequests();
     state = AsyncValue.data(
       completePagedRefresh(
         const PagedPage<Topic>(items: <Topic>[], hasMore: false),

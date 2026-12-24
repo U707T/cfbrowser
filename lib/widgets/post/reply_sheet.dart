@@ -79,6 +79,8 @@ Future<void> _waitForEmbeddedBrowserTeardown() async {
 /// [initialTitle] 可选，预填标题（私信模式时使用）
 /// [onEnqueued] 可选，帖子被送审时回调(携带待审内容摘要);
 /// 不传时降级为 toast 提示 + 「查看」跳转待审列表页
+/// [onPrivateMessageSent] 可选，私信发送成功回调(私信模式 pop(null) 不带
+/// Post,调用方靠它刷新收件箱/已发送等列表)
 /// 返回创建的 Post 对象，取消或失败返回 null
 Future<Post?> showReplySheet({
   required BuildContext context,
@@ -98,6 +100,7 @@ Future<Post?> showReplySheet({
   bool isPmWithNonHumanUser = false,
   ShortcutSurfaceConfig? shortcutSurface,
   ValueChanged<PendingPost>? onEnqueued,
+  VoidCallback? onPrivateMessageSent,
 }) async {
   final suspension = DynamicContentSuspensionService.instance.acquire(
     reason: 'reply_sheet',
@@ -128,6 +131,7 @@ Future<Post?> showReplySheet({
         isPrivateMessageTopic: isPrivateMessageTopic,
         isPmWithNonHumanUser: isPmWithNonHumanUser,
         onEnqueued: onEnqueued,
+        onPrivateMessageSent: onPrivateMessageSent,
       ),
     );
   } finally {
@@ -193,6 +197,9 @@ class ReplySheet extends ConsumerStatefulWidget {
   final bool isPmWithNonHumanUser; // 当前私信话题是否包含非真人用户
   final ValueChanged<PendingPost>? onEnqueued; // 帖子被送审时回调
 
+  /// 私信发送成功回调:私信模式返回 null,调用方靠它刷新收件箱/已发送
+  final VoidCallback? onPrivateMessageSent;
+
   const ReplySheet({
     super.key,
     this.topicId,
@@ -209,6 +216,7 @@ class ReplySheet extends ConsumerStatefulWidget {
     this.isPrivateMessageTopic = false,
     this.isPmWithNonHumanUser = false,
     this.onEnqueued,
+    this.onPrivateMessageSent,
   });
 
   @override
@@ -1062,6 +1070,8 @@ class _ReplySheetState extends ConsumerState<ReplySheet> {
         // 发送成功后删除草稿
         await _draftController?.deleteDraft();
         _submitted = true;
+        // 私信不返回 Post,先通知调用方刷新列表
+        widget.onPrivateMessageSent?.call();
         if (!mounted) return;
         Navigator.of(context).pop(null); // 私信模式不返回 Post
       } else {

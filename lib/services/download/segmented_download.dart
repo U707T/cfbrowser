@@ -522,7 +522,12 @@ class SegmentedDownloader {
   }
 
   void _ensureWorkers() {
-    while (!_cancelled && _activeWorkers < _targetWorkers) {
+    // 必须同时要求还有未派发的分段：分段全部派发后，新起的 worker 会在第一个
+    // await 之前同步走完 break/finally 把 _activeWorkers 减回去，while 条件
+    // 恒成立会让主 isolate 陷入同步死循环（自适应循环每 2 秒会调一次这里）。
+    while (!_cancelled &&
+        _activeWorkers < _targetWorkers &&
+        _nextSegment < _segments.length) {
       _activeWorkers++;
       unawaited(_worker());
     }

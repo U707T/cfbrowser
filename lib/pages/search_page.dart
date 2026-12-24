@@ -50,6 +50,23 @@ String normalizeDirectSearchLink(String rawValue) {
   return value;
 }
 
+/// 搜索请求代次（纯逻辑，便于单测）。
+///
+/// 每次发起搜索/清空都 [begin] 一代；异步结果提交前用 [isCurrent] 校验，
+/// 过期（用户已改词、已清空、已换筛选）的结果直接丢弃，不能用旧结果
+/// 覆盖新查询的界面。
+@visibleForTesting
+class SearchQueryGeneration {
+  int _value = 0;
+
+  int get value => _value;
+
+  /// 开始新一代请求并返回本代编号
+  int begin() => ++_value;
+
+  bool isCurrent(int generation) => generation == _value;
+}
+
 /// 搜索页面
 class SearchPage extends ConsumerStatefulWidget {
   static const double parallelMasterWidth = PaneBreakpoints.wideMasterWidth;
@@ -119,6 +136,10 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   String _currentQuery = '';
   int _currentPage = 1;
   bool _isLoadingMore = false;
+
+  /// 搜索请求代次:迟到的旧查询/旧页码结果不许写状态
+  final SearchQueryGeneration _searchGeneration = SearchQueryGeneration();
+
   List<SearchPost> _standardPosts = []; // 标准搜索结果（原始）
   List<SearchPost> _allPosts = []; // 最终展示列表（融合后）
   List<SearchUser> _allUsers = [];
@@ -313,6 +334,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         _hasMoreUsers = false;
         _hasError = false;
         _isLoadMoreFailed = false;
+        _isSearchingAi = false;
       });
       _performSearch();
     }
@@ -508,6 +530,13 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       final service = ref.read(discourseServiceProvider);
       final aiResult = await service.semanticSearch(query: query);
       if (!mounted) return;
+      // 查询已换/已清空:旧查询的语义结果晚到,丢弃。
+      // 转圈标记必须一起复位:例如已切到非 relevance 排序,这轮不会再有
+      // 新的 AI 请求来关它,漏了就一直转
+      if (_stripOrderFromQuery(_currentQuery) != query) {
+        setState(() => _isSearchingAi = false);
+        return;
+      }
 
       // 标记为 AI 生成
       _aiPosts = aiResult.posts
@@ -527,7 +556,11 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   Future<void> _performSearch() async {
     if (_currentQuery.isEmpty) return;
 
-    final isLoadMore = _currentPage > 1;
+    // 查询代次 + 页码都取快照:请求期间用户改词/清空/换页时,迟到结果
+    // 一律丢弃,不按可变的 _currentPage 写状态
+    final generation = _searchGeneration.begin();
+    final pageNumber = _currentPage;
+    final isLoadMore = pageNumber > 1;
     if (!isLoadMore) {
       _loadMoreCoordinator.resetCooldown();
     }
@@ -560,18 +593,19 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       }
 
       // 首页搜索时并行触发 AI 语义搜索
-      if (_currentPage == 1 && _shouldTriggerAiSearch()) {
+      if (pageNumber == 1 && _shouldTriggerAiSearch()) {
         _triggerAiSearch(cleanQuery);
       }
 
       final result = await service.search(
         query: searchQuery,
-        page: _currentPage,
+        page: pageNumber,
         typeFilter: 'topic',
       );
 
+      if (!mounted || !_searchGeneration.isCurrent(generation)) return;
       setState(() {
-        if (_currentPage == 1) {
+        if (pageNumber == 1) {
           _standardPosts = result.posts;
           _allUsers = result.users;
         } else {
@@ -583,6 +617,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
         _rebuildDisplayPosts();
       });
     } catch (e, s) {
+      if (!mounted || !_searchGeneration.isCurrent(generation)) return;
       setState(() {
         _isLoadingMore = false;
         if (isLoadMore) {
@@ -623,6 +658,8 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   void _clearSearch() {
     _searchController.clear();
     _loadMoreCoordinator.resetCooldown();
+    // 作废在途搜索:清空后迟到的结果不能把列表又填回来
+    _searchGeneration.begin();
     setState(() {
       _currentQuery = '';
       _standardPosts = [];

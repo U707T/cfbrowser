@@ -896,13 +896,18 @@ class NetworkSettingsService {
     _touch();
   }
 
-  Future<void> setServerIp(String? ip) async {
+  /// 保存固定出口 IP（`null`/空串 = 自动优选）。
+  ///
+  /// 返回 false 表示没有生效：输入不是合法 IP，或本地存储未就绪。调用方据此
+  /// 提示错误，而不是像早先那样静默 return、页面仍提示「已保存」。
+  Future<bool> setServerIp(String? ip) async {
     final prefs = _prefs;
-    if (prefs == null) return;
+    if (prefs == null) return false;
     final trimmed = ip?.trim();
     final value = (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
-    if (value != null && validateDohIp(value) != null) return;
-    if (notifier.value.serverIp == value) return;
+    if (value != null && validateDohIp(value) != null) return false;
+    // 值没变也视作已生效，避免调用方把「无变化」当成保存失败
+    if (notifier.value.serverIp == value) return true;
     notifier.value = notifier.value.copyWith(serverIp: () => value);
     _clearResolvedHostCache();
     if (value != null) {
@@ -912,6 +917,7 @@ class NetworkSettingsService {
     }
     _scheduleApplyProxyState();
     _touch();
+    return true;
   }
 
   Future<void> setEchServer(String? url) async {

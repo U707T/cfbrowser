@@ -285,28 +285,7 @@ class _GatewayAdapterWrapper implements HttpClientAdapter {
     if (!shouldUseRhttp && settings.routesAppThroughGateway) {
       final port = settings.current.proxyPort;
       if (port != null && uri.scheme == 'https') {
-        // 保存原始状态
-        final savedBaseUrl = options.baseUrl;
-        final savedPath = options.path;
-        final savedHost = options.headers['Host'];
-
-        // 改写为明文 HTTP 指向 localhost gateway
-        // Host 必须带上非默认端口：网关按 Host 头决定上游 host:port，只写
-        // 域名会把 https://host:8443 的请求打到 443。
-        options.headers['Host'] = uri.port == 443
-            ? uri.host
-            : '${uri.host}:${uri.port}';
-        final gatewayUri = Uri(
-          scheme: 'http',
-          host: '127.0.0.1',
-          port: port,
-          path: uri.path,
-          query: uri.query.isEmpty ? null : uri.query,
-          fragment: uri.fragment.isEmpty ? null : uri.fragment,
-        );
-        options.baseUrl = '';
-        options.path = gatewayUri.toString();
-
+        final restore = applyGatewayRewrite(options, uri, port);
         try {
           final body = await _inner.fetch(options, requestStream, cancelFuture);
           // 连本机网关本身失败（抛错）不算论坛连不上，只看网关回的结果
@@ -314,13 +293,7 @@ class _GatewayAdapterWrapper implements HttpClientAdapter {
           return body;
         } finally {
           // 恢复原始 URL，确保拦截器响应链始终看到原始域名
-          options.baseUrl = savedBaseUrl;
-          options.path = savedPath;
-          if (savedHost != null) {
-            options.headers['Host'] = savedHost;
-          } else {
-            options.headers.remove('Host');
-          }
+          restore();
         }
       }
     }
@@ -382,6 +355,61 @@ class _GatewayAdapterWrapper implements HttpClientAdapter {
     }
     return requestCanUseWebViewAdapter(options);
   }
+}
+
+/// 计算网关改写后的请求 URL（明文 HTTP 指向本机网关）。
+///
+/// [original] 是改写前的原始 URI：path 原样带过来，查询串用 `uri.query`
+/// （已是编码后的形式），避免二次编码或丢参数。
+@visibleForTesting
+String gatewayUrlForRequest(Uri original, int port) {
+  return Uri(
+    scheme: 'http',
+    host: '127.0.0.1',
+    port: port,
+    path: original.path,
+    query: original.query.isEmpty ? null : original.query,
+    fragment: original.fragment.isEmpty ? null : original.fragment,
+  ).toString();
+}
+
+/// 把请求改写成指向本机网关，返回还原函数（在 `finally` 里调用）。
+///
+/// 关键：写回的 path 里**已经带着编码后的查询串**，而 Dio 的
+/// `RequestOptions.uri` 还会把 `queryParameters` 再拼一次（见
+/// third_party/dio/lib/src/options.dart 的 `uri` getter），所以必须在这里
+/// 临时清空 `queryParameters` 并在还原时放回去；否则网关模式下论坛搜索/分页
+/// 会变成 `?q=a&q=a`、分页参数翻倍（重复参数）。
+@visibleForTesting
+void Function() applyGatewayRewrite(
+  RequestOptions options,
+  Uri original,
+  int port,
+) {
+  final savedBaseUrl = options.baseUrl;
+  final savedPath = options.path;
+  final savedQueryParameters = options.queryParameters;
+  final savedHost = options.headers['Host'];
+
+  // Host 必须带上非默认端口：网关按 Host 头决定上游 host:port，只写
+  // 域名会把 https://host:8443 的请求打到 443。
+  options.headers['Host'] = original.port == 443
+      ? original.host
+      : '${original.host}:${original.port}';
+  options.baseUrl = '';
+  options.path = gatewayUrlForRequest(original, port);
+  options.queryParameters = const <String, dynamic>{};
+
+  return () {
+    options.baseUrl = savedBaseUrl;
+    options.path = savedPath;
+    options.queryParameters = savedQueryParameters;
+    if (savedHost != null) {
+      options.headers['Host'] = savedHost;
+    } else {
+      options.headers.remove('Host');
+    }
+  };
 }
 
 /// 论坛的主域或子域（本仓单站点：AppConstants.baseUrl）

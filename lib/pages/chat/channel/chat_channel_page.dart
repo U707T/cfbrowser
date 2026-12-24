@@ -61,7 +61,9 @@ import '../chat_channel_info_page.dart';
 import '../chat_flag_sheet.dart';
 import 'chat_composer_controller.dart';
 import '../chat_search_page.dart';
+
 import 'package:common_ui/common_ui.dart';
+
 import 'chat_message_menu.dart';
 import '../../../theme/mojian_theme.dart';
 
@@ -70,6 +72,50 @@ part '_chat_widgets.dart';
 part '_message_bubble.dart';
 part '_message_rows.dart';
 part '_message_list.dart';
+
+/// 编辑旧消息期间的输入暂存（纯逻辑，便于单测）。
+///
+/// 输入条只有一份文本：进入编辑会把输入框换成旧消息正文，用户正在写的
+/// 普通草稿必须先挪到一边，结束/取消编辑时原样放回，否则草稿被旧消息
+/// 覆盖、或取消编辑后清空输入被当成"清空草稿"回写。
+@visibleForTesting
+class ChatEditDraftStash {
+  String _input = '';
+  ChatMessage? _reply;
+  bool _active = false;
+
+  /// 是否处于"暂存了普通输入"的状态
+  bool get isActive => _active;
+
+  /// 暂存的原普通输入
+  String get input => _input;
+
+  /// 暂存的原回复目标
+  ChatMessage? get reply => _reply;
+
+  /// 进入编辑：记下当前普通输入与回复目标
+  void begin({required String input, ChatMessage? reply}) {
+    _input = input;
+    _reply = reply;
+    _active = true;
+  }
+
+  /// 结束/取消编辑：取出原输入与回复目标并清空暂存
+  ({String input, ChatMessage? reply}) end() {
+    final result = (input: _input, reply: _reply);
+    _input = '';
+    _reply = null;
+    _active = false;
+    return result;
+  }
+
+  /// 编辑发送失败后能否把编辑正文放回输入框：只有用户还没在恢复出来的
+  /// 输入框里继续输入时才允许，否则会把刚敲的新消息覆盖掉
+  static bool canRestoreEditText({
+    required String currentInput,
+    required String stashedInput,
+  }) => currentInput == stashedInput;
+}
 
 /// 聊天窗:气泡流 + 底部常驻输入条
 ///
@@ -112,6 +158,9 @@ class _ChatChannelPageState extends ConsumerState<ChatChannelPage>
 
   /// 编辑态:非空表示输入条在编辑这条消息
   ChatMessage? _editing;
+
+  /// 编辑前的普通输入与回复目标暂存(编辑/取消编辑后原样恢复)
+  final ChatEditDraftStash _editStash = ChatEditDraftStash();
 
   /// 回复态:非空表示发送时带 in_reply_to_id
   ChatMessage? _replyingTo;
@@ -243,9 +292,13 @@ class _ChatChannelPageState extends ConsumerState<ChatChannelPage>
     _scrolling.dispose();
     _composerHeight.dispose();
     _draftDebounce?.cancel();
-    // 退出即存(不等节流窗口;编辑态不算草稿)
-    if (_editing == null && _inputController.text != _lastSavedDraft) {
-      _persistDraft(_inputController.text);
+    // 退出即存(不等节流窗口;编辑内容不算草稿——编辑态要存的是进入编辑前
+    // 暂存的普通输入,否则取消编辑后清空的输入会把服务端草稿清掉)
+    final draftText = _editStash.isActive
+        ? _editStash.input
+        : _inputController.text;
+    if (draftText != _lastSavedDraft) {
+      _persistDraft(draftText);
     }
     _scrollController.dispose();
     _inputController.dispose();
@@ -295,6 +348,9 @@ class _ChatChannelPageState extends ConsumerState<ChatChannelPage>
     if (_editing != null) return; // 编辑态不覆盖草稿
     _draftDebounce?.cancel();
     _draftDebounce = Timer(const Duration(seconds: 2), () {
+      // 计时器可能在"进入编辑"之前就排好了,回调执行时必须再确认一次,
+      // 否则编辑中的旧消息正文会被存成普通草稿
+      if (_editing != null) return;
       final text = _inputController.text;
       if (text == _lastSavedDraft) return;
       _persistDraft(text);
@@ -312,6 +368,33 @@ class _ChatChannelPageState extends ConsumerState<ChatChannelPage>
             data: text.trim().isEmpty ? null : {'message': text},
           ),
     );
+  }
+
+  /// 进入编辑：先取消防抖保存并暂存普通输入与回复目标，再换成旧消息正文。
+  /// 输入框只有一份文本，不暂存就等于用旧消息覆盖用户没发出去的草稿。
+  void _beginEdit(ChatMessage message) {
+    _draftDebounce?.cancel();
+    // 编辑 A 期间再点另一条消息的「编辑」:只在没有暂存时记录第一份草稿。
+    // 重复 begin 会用 A 的正文覆盖掉进入编辑前的普通草稿,结束时草稿永久丢失。
+    if (!_editStash.isActive) {
+      _editStash.begin(input: _inputController.text, reply: _replyingTo);
+    }
+    setState(() {
+      _replyingTo = null;
+      _editing = message;
+      _inputController.text = message.message;
+    });
+    _inputFocus.requestFocus();
+  }
+
+  /// 结束编辑并放回进入编辑前的普通输入与回复目标
+  void _endEdit() {
+    final stashed = _editStash.end();
+    setState(() {
+      _editing = null;
+      _replyingTo = stashed.reply;
+      _inputController.text = stashed.input;
+    });
   }
 
   void _flashHighlight(int messageId) {
@@ -773,15 +856,33 @@ class _ChatChannelPageState extends ConsumerState<ChatChannelPage>
     // 编辑态:提交编辑而不是发新消息
     final editing = _editing;
     if (editing != null) {
-      _inputController.clear();
-      setState(() => _editing = null);
+      // 编辑正文不算草稿:先退出编辑态并把进入编辑前的普通输入放回输入框,
+      // 编辑请求在途中用户看到的仍是自己的草稿
+      final stashed = _editStash.end();
+      setState(() {
+        _editing = null;
+        _replyingTo = stashed.reply;
+        _inputController.text = stashed.input;
+      });
       try {
         await _notifier.edit(editing.id, text);
       } catch (e) {
-        if (mounted) {
-          // 编辑失败:恢复编辑态让用户重试,不丢草稿
-          _inputController.text = text;
-          setState(() => _editing = editing);
+        if (!mounted) return;
+        if (ChatEditDraftStash.canRestoreEditText(
+          currentInput: _inputController.text,
+          stashedInput: stashed.input,
+        )) {
+          // 用户还没在恢复出来的输入框里动手:回到编辑态并放回编辑正文,
+          // 让用户直接重试
+          _editStash.begin(input: stashed.input, reply: stashed.reply);
+          setState(() {
+            _replyingTo = null;
+            _editing = editing;
+            _inputController.text = text;
+          });
+        } else {
+          // 用户已经开始写新内容:不覆盖,只提示编辑失败
+          ToastService.showError(e.toString());
         }
       }
       return;
@@ -890,12 +991,7 @@ class _ChatChannelPageState extends ConsumerState<ChatChannelPage>
       case ChatMessageAction.copyText:
         copyChatMessageText(message);
       case ChatMessageAction.edit:
-        setState(() {
-          _replyingTo = null;
-          _editing = message;
-          _inputController.text = message.message;
-        });
-        _inputFocus.requestFocus();
+        _beginEdit(message);
       case ChatMessageAction.delete:
         final confirmed = await showAppDialog<bool>(
           context: context,
@@ -1088,8 +1184,12 @@ class _ChatChannelPageState extends ConsumerState<ChatChannelPage>
       return;
     }
 
+    // 编辑中点回复:放回被编辑的普通草稿再进入回复态,不要丢掉用户输入
+    final wasEditing = _editing != null;
+    final stashedInput = _editStash.isActive ? _editStash.end().input : '';
     setState(() {
       _editing = null;
+      if (wasEditing) _inputController.text = stashedInput;
       _replyingTo = message;
     });
     _inputFocus.requestFocus();
@@ -1425,11 +1525,15 @@ class _ChatChannelPageState extends ConsumerState<ChatChannelPage>
                         replyingTo: _replyingTo,
                         onSend: (uploadIds) => _send(uploadIds: uploadIds),
                         onSendSticker: _sendSticker,
-                        onCancelContext: () => setState(() {
-                          if (_editing != null) _inputController.clear();
-                          _editing = null;
-                          _replyingTo = null;
-                        }),
+                        onCancelContext: () {
+                          // 取消编辑:放回进入编辑前的普通输入,不能清空输入框
+                          // (清空会被退出/防抖逻辑当成"用户清空了草稿"回写)
+                          if (_editing != null) {
+                            _endEdit();
+                            return;
+                          }
+                          setState(() => _replyingTo = null);
+                        },
                       ),
               ),
             ),

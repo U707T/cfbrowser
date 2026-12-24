@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/browser/browser_scope_service.dart';
+import '../services/network/doh/doh_server_rules.dart';
 import '../services/network/doh/network_settings_service.dart';
 
 /// 加速范围设置页。
@@ -50,15 +51,35 @@ class _BrowserScopePageState extends State<BrowserScopePage> {
 
   Future<void> _save() async {
     if (_saving) return;
-    setState(() => _saving = true);
     final messenger = ScaffoldMessenger.maybeOf(context);
+    final ip = _ipController.text.trim();
+    // 保存前先校验固定出口 IP：非法值早先会被 service 静默丢弃，页面却仍提示
+    // 「已保存 / 网关已重启」，用户以为生效了。这里拦在保存前，已保存的原值不变。
+    final ipIssue = validateFixedServerIpInput(ip);
+    if (ipIssue != null) {
+      messenger?.showSnackBar(
+        SnackBar(
+          content: Text('固定出口 IP 无效：${_fixedServerIpIssueText(ipIssue)}'),
+        ),
+      );
+      return;
+    }
+    setState(() => _saving = true);
     try {
       final update = await BrowserScopeService.instance.setMitmHosts(
         _parseHosts(),
       );
       final hosts = update.accepted;
-      final ip = _ipController.text.trim();
-      await NetworkSettingsService.instance.setServerIp(ip.isEmpty ? null : ip);
+      final ipSaved = await NetworkSettingsService.instance.setServerIp(
+        ip.isEmpty ? null : ip,
+      );
+      if (!ipSaved) {
+        // 本地存储未就绪或校验未通过：不能继续报「已保存」。
+        messenger?.showSnackBar(
+          const SnackBar(content: Text('固定出口 IP 保存失败：设置未生效')),
+        );
+        return;
+      }
       // 范围与出口 IP 都是网关启动参数，改完必须重启才生效。
       // restartProxy 现在会真的 stop + start，并返回真实结果（🟡1）。
       final restarted = await NetworkSettingsService.instance.restartProxy();
@@ -91,6 +112,18 @@ class _BrowserScopePageState extends State<BrowserScopePage> {
 
   Future<void> _resetHosts() async {
     _hostsController.text = BrowserScopeService.defaultHosts.join('\n');
+  }
+
+  /// 固定出口 IP 校验问题的提示文案（服务层只给类型，文案留在页面）。
+  String _fixedServerIpIssueText(FixedServerIpIssue issue) {
+    switch (issue) {
+      case FixedServerIpIssue.invalidIp:
+        return '请输入合法的 IPv4/IPv6 地址（留空为自动优选）';
+      case FixedServerIpIssue.portOutOfRange:
+        return '端口超出范围（1–65535）';
+      case FixedServerIpIssue.portNotAllowed:
+        return '只填 IP 地址，不要带端口';
+    }
   }
 
   @override

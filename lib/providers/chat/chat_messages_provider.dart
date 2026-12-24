@@ -60,6 +60,21 @@ class ChatMessagesState {
 /// [targetMessageId] 非空时首屏围绕锚点加载(通知/链接直达)
 typedef ChatStreamKey = ({int channelId, int? threadId, int? targetMessageId});
 
+/// 临时消息的完整发送参数。
+///
+/// 输入框和上传任务在发送后就被清掉了,重发只能靠这份记录还原回复目标
+/// 与附件,否则重发会丢附件、丢回复关系。
+@visibleForTesting
+class ChatStagedSendParams {
+  const ChatStagedSendParams({this.inReplyToId, this.uploadIds = const []});
+
+  final int? inReplyToId;
+  final List<int> uploadIds;
+
+  /// 发送接口的 upload_ids 参数:没有附件时传 null(接口约定)
+  List<int>? get uploadIdsPayload => uploadIds.isEmpty ? null : uploadIds;
+}
+
 /// 单频道/单 thread 消息流:首屏定位未读 + 双向分页 + MessageBus 实时 + 乐观发送
 class ChatMessagesNotifier extends AsyncNotifier<ChatMessagesState> {
   ChatMessagesNotifier(this.streamKey);
@@ -67,6 +82,9 @@ class ChatMessagesNotifier extends AsyncNotifier<ChatMessagesState> {
   static const _uuid = Uuid();
 
   final ChatStreamKey streamKey;
+
+  /// stagedId → 初次发送参数(重发共用同一条发送路径)
+  final Map<String, ChatStagedSendParams> _stagedSendParams = {};
 
   int get channelId => streamKey.channelId;
   int? get threadId => streamKey.threadId;
@@ -221,6 +239,7 @@ class ChatMessagesNotifier extends AsyncNotifier<ChatMessagesState> {
       final index = list.indexWhere((m) => m.stagedId == stagedId);
       if (index >= 0) {
         list[index] = message;
+        _stagedSendParams.remove(stagedId);
         state = AsyncData(current.copyWith(messages: list));
         if (!isThread) _bumpChannelList(message);
         return;
@@ -536,6 +555,13 @@ class ChatMessagesNotifier extends AsyncNotifier<ChatMessagesState> {
 
     final user = ref.read(currentUserProvider).value;
     final stagedId = _uuid.v4();
+    // 临时消息必须记住完整发送参数:上次失败后重发时,输入框和上传任务
+    // 都已经清掉,只能靠这份记录还原回复目标与附件
+    final params = ChatStagedSendParams(
+      inReplyToId: inReplyToId,
+      uploadIds: List<int>.unmodifiable(uploadIds),
+    );
+    _stagedSendParams[stagedId] = params;
 
     String cooked;
     try {
@@ -568,20 +594,34 @@ class ChatMessagesNotifier extends AsyncNotifier<ChatMessagesState> {
     );
 
     final afterStage = state.value;
-    if (afterStage == null) return;
+    if (afterStage == null) {
+      // 窗口在 cook 期间被关掉:这条消息既不上屏也不会发送,
+      // 发送参数记录必须一起清掉,否则会一直挂在 map 里
+      _stagedSendParams.remove(stagedId);
+      return;
+    }
     state = AsyncData(
       afterStage.copyWith(messages: [...afterStage.messages, staged]),
     );
 
+    await _dispatchStaged(stagedId: stagedId, text: text, params: params);
+  }
+
+  /// 初发与重发共用同一条发送路径:带上完整的回复目标与附件
+  Future<void> _dispatchStaged({
+    required String stagedId,
+    required String text,
+    required ChatStagedSendParams params,
+  }) async {
     try {
       final service = ref.read(discourseServiceProvider);
       final messageId = await service.sendChatMessage(
         channelId,
         message: text,
         stagedId: stagedId,
-        inReplyToId: inReplyToId,
+        inReplyToId: params.inReplyToId,
         threadId: threadId,
-        uploadIds: uploadIds.isEmpty ? null : uploadIds,
+        uploadIds: params.uploadIdsPayload,
       );
       // 正常靠 MessageBus sent 广播带 staged_id 回来替换;但回复被服务端
       // 归入 thread 时广播只发子通道,主流对账不到——10s 兜底:直接用
@@ -589,17 +629,19 @@ class ChatMessagesNotifier extends AsyncNotifier<ChatMessagesState> {
       _scheduleStagedFallback(stagedId, messageId);
     } catch (e) {
       debugPrint('[ChatMessages#$channelId] 发送失败: $e');
-      final fresh = state.value;
-      if (fresh == null) return;
-      final list = [...fresh.messages];
-      final index = list.indexWhere((m) => m.stagedId == stagedId);
-      if (index >= 0) {
-        list[index] = list[index].copyWith(
-          sendState: ChatMessageSendState.failed,
-        );
-        state = AsyncData(fresh.copyWith(messages: list));
-      }
+      _markStagedFailed(stagedId);
     }
+  }
+
+  /// 把临时消息标记为发送失败(保留在列表里,等用户重试或丢弃)
+  void _markStagedFailed(String stagedId) {
+    final fresh = state.value;
+    if (fresh == null) return;
+    final list = [...fresh.messages];
+    final index = list.indexWhere((m) => m.stagedId == stagedId);
+    if (index < 0) return;
+    list[index] = list[index].copyWith(sendState: ChatMessageSendState.failed);
+    state = AsyncData(fresh.copyWith(messages: list));
   }
 
   /// staged 兜底转正:10s 内没等到 sent 广播(如回复被归入 thread,
@@ -612,6 +654,7 @@ class ChatMessagesNotifier extends AsyncNotifier<ChatMessagesState> {
       final index = current.messages.indexWhere(
         (m) => m.stagedId == stagedId && m.isStaged,
       );
+      _stagedSendParams.remove(stagedId);
       if (index < 0) return; // 广播已对账,无事
       final list = [...current.messages];
       list[index] = list[index].copyWith(
@@ -635,30 +678,19 @@ class ChatMessagesNotifier extends AsyncNotifier<ChatMessagesState> {
     list[index] = message.copyWith(sendState: ChatMessageSendState.staged);
     state = AsyncData(current.copyWith(messages: list));
 
-    try {
-      final service = ref.read(discourseServiceProvider);
-      await service.sendChatMessage(
-        channelId,
-        message: message.message,
-        stagedId: stagedId,
-        threadId: threadId,
-      );
-    } catch (e) {
-      final fresh = state.value;
-      if (fresh == null) return;
-      final freshList = [...fresh.messages];
-      final freshIndex = freshList.indexWhere((m) => m.stagedId == stagedId);
-      if (freshIndex >= 0) {
-        freshList[freshIndex] = freshList[freshIndex].copyWith(
-          sendState: ChatMessageSendState.failed,
-        );
-        state = AsyncData(fresh.copyWith(messages: freshList));
-      }
-    }
+    // 重发复用初次发送时记下的回复目标与附件;缺失(老消息/已清理)时
+    // 降级为纯正文发送,不阻塞重试
+    final params = _stagedSendParams[stagedId] ?? const ChatStagedSendParams();
+    await _dispatchStaged(
+      stagedId: stagedId,
+      text: message.message,
+      params: params,
+    );
   }
 
   /// 移除失败的 staged 消息
   void removeStaged(String stagedId) {
+    _stagedSendParams.remove(stagedId);
     final current = state.value;
     if (current == null) return;
     state = AsyncData(

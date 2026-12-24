@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:app_icons/app_icons.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../models/draft.dart';
 import '../navigation/nav_action_bus.dart';
 import '../providers/discourse_providers.dart';
@@ -26,40 +27,135 @@ import '../widgets/topic/topic_card.dart' show mojianCardDecoration;
 import 'create_topic_page.dart';
 import 'topic_detail_page/topic_detail_page.dart';
 
-/// 草稿列表 Provider
+/// 草稿列表一页的条数（与 `getDrafts` 的 limit 默认值一致）
+@visibleForTesting
+const int kDraftsPageSize = 20;
+
+/// 是否还有下一页草稿。
+///
+/// Discourse 的 `/drafts.json` 未必下发 `has_more`（缺字段即 false），
+/// 只看它会让分页整段空转：拿不到标记时按「本页拉满一页」继续翻。
+@visibleForTesting
+bool draftsHasMore(DraftListResponse response) =>
+    response.hasMore || response.drafts.length >= kDraftsPageSize;
+
+/// 草稿列表 Notifier
 ///
 /// 在线时以服务端为准，同时补上本机还没同步上去的草稿；断网或请求失败
-/// 时退回本机缓存。
-final draftsProvider = FutureProvider.autoDispose<List<Draft>>((ref) async {
-  final service = ref.watch(discourseServiceProvider);
-  final store = ref.watch(localDraftStoreProvider);
-  final online =
-      ref.watch(isConnectedProvider).value ?? ConnectivityService().isConnected;
-  var local = <String, LocalDraftEntry>{};
-  String? account;
-  try {
-    account = await service.getUsername();
-    if (account != null) local = await store.list(account);
-  } catch (e) {
-    debugPrint('[DraftsPage] local drafts unavailable: $e');
-  }
-  if (!online) return mergeLocalDrafts([], local, serverAvailable: false);
-  try {
-    final response = await service.getDrafts();
-    if (account != null) {
-      try {
-        await store.cacheRemoteDrafts(account, response.drafts);
-        local = await store.list(account);
-      } catch (e) {
-        debugPrint('[DraftsPage] caching server drafts failed: $e');
-      }
+/// 时退回本机缓存。服务端一页只给 20 条，必须按 offset 继续翻——否则
+/// 草稿多于 20 条时后面的草稿在列表里根本看不到，也打不开。
+class DraftsListNotifier extends AsyncNotifier<List<Draft>> {
+  int _offset = 0;
+  bool _hasMore = false;
+  bool _loadingMore = false;
+
+  /// 列表重建代次：build()（下拉刷新/连接状态变化）会自增；
+  /// 在途翻页若跨代必须整体丢弃，否则旧快照会覆盖刚刷新好的第一页，
+  /// 并把 _offset 推过尚未加载的页（那几页草稿在列表里就看不到了）。
+  int _generation = 0;
+
+  bool get hasMore => _hasMore;
+  bool get isLoadingMore => _loadingMore;
+
+  @override
+  Future<List<Draft>> build() async {
+    _generation++;
+    _offset = 0;
+    _hasMore = false;
+    _loadingMore = false;
+    final service = ref.watch(discourseServiceProvider);
+    final store = ref.watch(localDraftStoreProvider);
+    final online =
+        ref.watch(isConnectedProvider).value ??
+        ConnectivityService().isConnected;
+    var local = <String, LocalDraftEntry>{};
+    String? account;
+    try {
+      account = await service.getUsername();
+      if (account != null) local = await store.list(account);
+    } catch (e) {
+      debugPrint('[DraftsPage] local drafts unavailable: $e');
     }
-    return mergeLocalDrafts(response.drafts, local, serverAvailable: true);
-  } catch (_) {
-    if (local.isEmpty) rethrow;
-    return mergeLocalDrafts([], local, serverAvailable: false);
+    if (!online) return mergeLocalDrafts([], local, serverAvailable: false);
+    try {
+      final response = await service.getDrafts(offset: 0, limit: kDraftsPageSize);
+      _hasMore = draftsHasMore(response);
+      _offset = response.drafts.length;
+      if (account != null) {
+        try {
+          await store.cacheRemoteDrafts(account, response.drafts);
+          local = await store.list(account);
+        } catch (e) {
+          debugPrint('[DraftsPage] caching server drafts failed: $e');
+        }
+      }
+      return mergeLocalDrafts(response.drafts, local, serverAvailable: true);
+    } catch (_) {
+      if (local.isEmpty) rethrow;
+      return mergeLocalDrafts([], local, serverAvailable: false);
+    }
   }
-});
+
+  /// 按远端 offset 加载下一页并去重，已加载部分（含离线合并结果）保持不动
+  Future<void> loadMore() async {
+    if (_loadingMore || !_hasMore) return;
+    final current = state.value;
+    if (current == null) return;
+    final generation = _generation;
+    final online =
+        ref.read(isConnectedProvider).value ??
+        ConnectivityService().isConnected;
+    if (!online) return;
+
+    _loadingMore = true;
+    try {
+      final service = ref.read(discourseServiceProvider);
+      final store = ref.read(localDraftStoreProvider);
+      final response = await service.getDrafts(
+        offset: _offset,
+        limit: kDraftsPageSize,
+      );
+      String? account;
+      var local = <String, LocalDraftEntry>{};
+      try {
+        account = await service.getUsername();
+        if (account != null) {
+          await store.cacheRemoteDrafts(account, response.drafts);
+          local = await store.list(account);
+        }
+      } catch (e) {
+        debugPrint('[DraftsPage] caching paged drafts failed: $e');
+      }
+      if (!ref.mounted || generation != _generation) return;
+      _offset += response.drafts.length;
+      _hasMore = response.drafts.isNotEmpty && draftsHasMore(response);
+      // 已加载部分当成"服务端列表"再走一次合并：既保留离线未同步稿，
+      // 也保证旧页里已同步过的草稿不被新页覆盖掉
+      state = AsyncData(
+        mergeLocalDrafts(
+          [...current, ...response.drafts],
+          local,
+          serverAvailable: true,
+        ),
+      );
+    } catch (e) {
+      // 刷新已经接手：这次失败不能把新列表的 _hasMore 关掉
+      if (generation != _generation) return;
+      // 失败就停下,不再自动重试:否则滚到底会反复打到同一个失败请求,
+      // 界面上又没有任何提示。下拉刷新会重建 provider,从第一页重新翻
+      _hasMore = false;
+      debugPrint('[DraftsPage] load more drafts failed: $e');
+    } finally {
+      // 跨代时新 build/新翻页已经接管标记，别把它们的 loading 状态清掉
+      if (generation == _generation) _loadingMore = false;
+    }
+  }
+}
+
+final draftsProvider =
+    AsyncNotifierProvider.autoDispose<DraftsListNotifier, List<Draft>>(
+      DraftsListNotifier.new,
+    );
 
 /// 草稿页:邮件式独立双栏。
 ///
@@ -135,7 +231,8 @@ class _DraftsPageState extends ConsumerState<DraftsPage> {
     final progress = raw < 0 ? 0.0 : raw;
     final current = ref.read(navScrollProgressProvider(NavEntryIds.drafts));
     final atZero = progress == 0 && current != 0;
-    final crossed = (progress >= navScrollIconThreshold) !=
+    final crossed =
+        (progress >= navScrollIconThreshold) !=
         (current >= navScrollIconThreshold);
     if (!atZero && !crossed && (progress - current).abs() < 4.0) return;
     ref.read(navScrollProgressProvider(NavEntryIds.drafts).notifier).state =
@@ -216,26 +313,35 @@ class _DraftsPageState extends ConsumerState<DraftsPage> {
               );
             }
 
-            return ListView.builder(
-              controller: _scrollController,
-              // 底部让出 extendBody 注入的底栏高度
-              // 墨笺:平铺行贴边,行间细线由行自己画
-              padding: EdgeInsets.fromLTRB(
-                mojian ? 0 : 12,
-                mojian ? 4 : 12,
-                mojian ? 0 : 12,
-                12 + MediaQuery.paddingOf(context).bottom,
-              ),
-              itemCount: drafts.length,
-              itemBuilder: (context, index) {
-                final draft = drafts[index];
-                return _DraftCard(
-                  draft: draft,
-                  selected: paneOpen && draft.draftKey == _selectedDraftKey,
-                  onTap: () => _onDraftTap(draft),
-                  onDelete: () => _onDraftDelete(draft),
-                );
+            // 服务端一页 20 条：滚到接近底部就按 offset 续拉下一页
+            return NotificationListener<ScrollNotification>(
+              onNotification: (notification) {
+                if (notification.metrics.extentAfter < 400) {
+                  ref.read(draftsProvider.notifier).loadMore();
+                }
+                return false;
               },
+              child: ListView.builder(
+                controller: _scrollController,
+                // 底部让出 extendBody 注入的底栏高度
+                // 墨笺:平铺行贴边,行间细线由行自己画
+                padding: EdgeInsets.fromLTRB(
+                  mojian ? 0 : 12,
+                  mojian ? 4 : 12,
+                  mojian ? 0 : 12,
+                  12 + MediaQuery.paddingOf(context).bottom,
+                ),
+                itemCount: drafts.length,
+                itemBuilder: (context, index) {
+                  final draft = drafts[index];
+                  return _DraftCard(
+                    draft: draft,
+                    selected: paneOpen && draft.draftKey == _selectedDraftKey,
+                    onTap: () => _onDraftTap(draft),
+                    onDelete: () => _onDraftDelete(draft),
+                  );
+                },
+              ),
             );
           },
           loading: () => const _DraftsListSkeleton(),
@@ -272,18 +378,18 @@ class _DraftsPageState extends ConsumerState<DraftsPage> {
         ),
       );
     } else if (Draft.isNewPrivateMessageKey(draftKey)) {
-      // 私信草稿：沿用原草稿 key 弹出回复框恢复（网页端 key 带时间戳后缀）
+      // 私信草稿：直接用原草稿 key 重开编辑器恢复（网页端 key 带时间戳后缀）。
+      // 收件人可能没存进草稿（保存时用户还没选人），不能因此拒绝续编；
+      // 收件人留到发送时校验，缺了编辑器会提示补选。
       final recipients = draft.data.recipients;
-      if (recipients != null && recipients.isNotEmpty) {
-        await showReplySheet(
-          context: context,
-          targetUsername: recipients.first,
-          draftKey: draftKey,
-        );
-      } else {
-        ToastService.showInfo(S.current.drafts_pmIncomplete);
-        return; // 不刷新
-      }
+      await showReplySheet(
+        context: context,
+        composePrivateMessage: true,
+        targetUsername: recipients != null && recipients.isNotEmpty
+            ? recipients.first
+            : null,
+        draftKey: draftKey,
+      );
     } else if (draftKey.startsWith('topic_')) {
       // 解析话题 ID 和帖子编号
       int? topicId;
@@ -307,7 +413,9 @@ class _DraftsPageState extends ConsumerState<DraftsPage> {
       // 宽屏:右栏打开话题+自动弹草稿回复框,列表留在左边接着处理下一条
       if (_canShowBothPanes) {
         setState(() => _selectedDraftKey = draftKey);
-        ref.read(selectedDraftPaneProvider.notifier).select(
+        ref
+            .read(selectedDraftPaneProvider.notifier)
+            .select(
               topicId: topicId,
               scrollToPostNumber: replyToPostNumber,
               autoOpenReply: true,
